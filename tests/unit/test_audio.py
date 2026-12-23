@@ -47,12 +47,17 @@ def _resampled_bytes(
     resampler: av.AudioResampler,
     frame: av.AudioFrame | None,
 ) -> list[bytes]:
-    """Return tightly sized PCM planes from the reference resampler."""
+    """Read valid samples through typed array slicing, not byte trimming."""
     resampled = resampler.resample(frame)
     if resampled is None:
         return []
     frames = resampled if isinstance(resampled, list) else [resampled]
-    return [bytes(rf.planes[0])[: rf.samples * 2] for rf in frames]
+    output: list[bytes] = []
+    for resampled_frame in frames:
+        samples = array.array("h")
+        samples.frombytes(bytes(resampled_frame.planes[0]))
+        output.append(samples[: resampled_frame.samples].tobytes())
+    return output
 
 
 def test_wav_chunks_recombine_to_one_sequential_decode(tmp_path: Path) -> None:
@@ -125,27 +130,73 @@ def test_chunks_keep_good_audio_after_a_long_undecodable_region(
 
     quiet = array.array("h")
     later_audio = array.array("h")
-    cursor = 0
+    last_chunk_end = 0
     for start, wav in iter_wav_chunks(path):
         pcm = wav[WAV_HEADER_SIZE:]
-        chunk_end = cursor + len(pcm) // 2
-        assert start == pytest.approx(cursor / WHISPER_SAMPLE_RATE)
+        chunk_start = round(start * WHISPER_SAMPLE_RATE)
+        chunk_end = chunk_start + len(pcm) // 2
+        assert chunk_start >= last_chunk_end
         assert len(pcm) / BYTES_PER_SECOND <= MAX_CHUNK_SECONDS
         for begin, end, selected in (
             (400 * WHISPER_SAMPLE_RATE, 410 * WHISPER_SAMPLE_RATE, quiet),
             (710 * WHISPER_SAMPLE_RATE, 720 * WHISPER_SAMPLE_RATE, later_audio),
         ):
-            overlap_start = max(begin, cursor)
+            overlap_start = max(begin, chunk_start)
             overlap_end = min(end, chunk_end)
             if overlap_start < overlap_end:
-                byte_start = (overlap_start - cursor) * 2
-                byte_end = (overlap_end - cursor) * 2
+                byte_start = (overlap_start - chunk_start) * 2
+                byte_end = (overlap_end - chunk_start) * 2
                 selected.extend(array.array("h", pcm[byte_start:byte_end]))
-        cursor = chunk_end
+        last_chunk_end = chunk_end
 
-    assert cursor / WHISPER_SAMPLE_RATE == pytest.approx(900.0, abs=0.15)
-    assert max(map(abs, quiet)) < 512
+    assert last_chunk_end / WHISPER_SAMPLE_RATE == pytest.approx(900.0, abs=0.15)
+    assert not quiet or max(map(abs, quiet)) < 512
     assert max(map(abs, later_audio)) > 1_000
+
+
+def test_long_packet_gaps_are_skipped_without_shifting_later_audio(
+    tmp_path: Path,
+) -> None:
+    """Gap-only requests are skipped while later decoded audio keeps its offset."""
+    path = tmp_path / "long-gap.mp3"
+    write_mp3(path, [(30.0, False), (770.0, False), (100.0, False)])
+    assert corrupt_mp3_packets(path, start=30.0, end=800.0) > 10_000
+
+    chunks = list(iter_wav_chunks(path))
+
+    assert len(chunks) == 2
+    assert chunks[0][0] == 0.0
+    assert chunks[1][0] == pytest.approx(600.0, abs=0.15)
+    assert all(
+        max(map(abs, array.array("h", wav[WAV_HEADER_SIZE:]))) > 1_000
+        for _, wav in chunks
+    )
+    later_audio = array.array("h", chunks[1][1][WAV_HEADER_SIZE:])
+    relative_start = round((810.0 - chunks[1][0]) * WHISPER_SAMPLE_RATE)
+    assert (
+        max(
+            map(
+                abs,
+                later_audio[relative_start : relative_start + 10 * WHISPER_SAMPLE_RATE],
+            )
+        )
+        > 1_000
+    )
+
+
+def test_decoded_silence_is_kept_as_audio(tmp_path: Path) -> None:
+    """Quiet decoded PCM is not mistaken for a gap made from bad packets."""
+    path = tmp_path / "decoded-silence.mp3"
+    write_mp3(path, [(2.0, True)])
+
+    chunks = list(iter_wav_chunks(path))
+
+    assert len(chunks) == 1
+    assert len(chunks[0][1][WAV_HEADER_SIZE:]) / BYTES_PER_SECOND == pytest.approx(
+        2.0,
+        abs=0.08,
+    )
+    assert max(map(abs, array.array("h", chunks[0][1][WAV_HEADER_SIZE:]))) < 512
 
 
 def test_iter_wav_chunks_wraps_pcm_in_a_valid_wav_header(tmp_path: Path) -> None:

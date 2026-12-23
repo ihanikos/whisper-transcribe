@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import struct
+from collections import deque
 from fractions import Fraction
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,7 @@ WHISPER_SAMPLE_RATE = 16_000
 CHUNK_SECONDS = 300.0
 CHUNK_TOLERANCE = 30.0
 MAX_CHUNK_SECONDS = CHUNK_SECONDS + 2 * CHUNK_TOLERANCE
+PYAV_METADATA_ERRORS_REMOVED_MAJOR = 19
 
 # Silence detection: peak absolute amplitude below threshold (16-bit PCM,
 # ~ -36 dBFS) sustained for at least SILENCE_MIN_SECONDS.
@@ -47,6 +49,7 @@ class _ChunkBuffer:
         self.total_samples = 0
         self.max_samples = int(MAX_CHUNK_SECONDS * WHISPER_SAMPLE_RATE)
         self.max_bytes = self.max_samples * 2
+        self.spans: deque[tuple[int, bool]] = deque()
 
     @property
     def has_samples(self) -> bool:
@@ -57,7 +60,9 @@ class _ChunkBuffer:
         """Append decoded PCM and yield full chunks as needed."""
         if pcm:
             self.pcm.extend(pcm)
-            self.total_samples += len(pcm) // 2
+            samples = len(pcm) // 2
+            self.total_samples += samples
+            self._append_span(samples, is_decoded=True)
             yield from self._emit_ready()
 
     def append_silence(self, samples: int) -> Iterator[tuple[float, bytes]]:
@@ -68,12 +73,13 @@ class _ChunkBuffer:
             count = min(samples, room + 1)
             self.pcm.extend(bytes(count * 2))
             self.total_samples += count
+            self._append_span(count, is_decoded=False)
             samples -= count
             yield from self._emit_ready()
 
     def finish(self) -> Iterator[tuple[float, bytes]]:
         """Yield the final partial chunk at true decoder EOF."""
-        if self.pcm:
+        if self.pcm and any(is_decoded for _, is_decoded in self.spans):
             start = self.start_samples / WHISPER_SAMPLE_RATE
             yield start, _wav_bytes(bytes(self.pcm))
 
@@ -82,9 +88,31 @@ class _ChunkBuffer:
             size = min(self._cut_samples(), len(self.pcm) // 2)
             start = self.start_samples / WHISPER_SAMPLE_RATE
             chunk = bytes(self.pcm[: size * 2])
+            has_decoded_audio = self._consume_spans(size)
             del self.pcm[: size * 2]
             self.start_samples += size
-            yield start, _wav_bytes(chunk)
+            if has_decoded_audio:
+                yield start, _wav_bytes(chunk)
+
+    def _append_span(self, samples: int, *, is_decoded: bool) -> None:
+        """Track decoded audio separately from silence for missing packets."""
+        if self.spans and self.spans[-1][1] == is_decoded:
+            previous_samples, _ = self.spans[-1]
+            self.spans[-1] = (previous_samples + samples, is_decoded)
+        else:
+            self.spans.append((samples, is_decoded))
+
+    def _consume_spans(self, samples: int) -> bool:
+        """Consume a PCM prefix and report whether it held decoded audio."""
+        has_decoded_audio = False
+        while samples:
+            span_samples, is_decoded = self.spans.popleft()
+            consumed = min(samples, span_samples)
+            has_decoded_audio = has_decoded_audio or is_decoded
+            if consumed < span_samples:
+                self.spans.appendleft((span_samples - consumed, is_decoded))
+            samples -= consumed
+        return has_decoded_audio
 
     def _cut_samples(self) -> int:
         """Choose a nearby silent sample, or the target grid sample."""
@@ -163,7 +191,13 @@ def iter_wav_chunks(source: Path) -> Iterator[tuple[float, bytes]]:
     their packet duration, preserving timestamps for later audio.
     """
     try:
-        with av.open(str(source)) as container:
+        open_options: dict[str, str] = {}
+        if (
+            int(av.__version__.split(".", maxsplit=1)[0])
+            < PYAV_METADATA_ERRORS_REMOVED_MAJOR
+        ):
+            open_options["metadata_errors"] = "ignore"
+        with av.open(str(source), **open_options) as container:  # type: ignore[call-overload]
             if not container.streams.audio:
                 msg = f"{source} contains no audio stream"
                 raise AudioConversionError(msg)

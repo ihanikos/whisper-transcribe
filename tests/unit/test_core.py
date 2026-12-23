@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import struct
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
+import av
 import pytest
 import structlog.testing
 
@@ -188,6 +189,92 @@ def test_transcribe_file_keeps_short_mp3_in_one_verbatim_response(
     assert result.output.read_text() == CANNED_VTT
 
 
+def test_transcribe_file_keeps_audio_with_non_utf8_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A real MP3 with invalid UTF-8 metadata still sends all its audio."""
+    mp3 = tmp_path / "invalid-metadata.mp3"
+    write_mp3(mp3, [(2.0, False)], include_metadata=False)
+    payload = b"\x03bad-utf8-\xff"
+    frame = b"TIT2" + struct.pack(">I", len(payload)) + b"\x00\x00" + payload
+    tag_size = len(frame)
+    id3_header = b"ID3\x03\x00\x00" + bytes(
+        (
+            (tag_size >> 21) & 0x7F,
+            (tag_size >> 14) & 0x7F,
+            (tag_size >> 7) & 0x7F,
+            tag_size & 0x7F,
+        ),
+    )
+    mp3.write_bytes(id3_header + frame + mp3.read_bytes())
+
+    current_open = av.open
+
+    def legacy_metadata_open(
+        file: str,
+        *,
+        metadata_errors: str,
+    ) -> av.container.InputContainer:
+        if metadata_errors != "ignore":
+            encoding = "utf-8"
+            raise UnicodeDecodeError(encoding, b"\xff", 0, 1, "invalid start byte")
+        return cast("av.container.InputContainer", current_open(file))
+
+    monkeypatch.setattr(av, "__version__", "18.1.0")
+    monkeypatch.setattr(av, "open", legacy_metadata_open)
+    client = CapturingClient()
+
+    result = transcribe_file(mp3, client, TranscribeOptions())
+
+    assert result.status == "written"
+    assert client.calls == 1
+    assert _submitted_audio_seconds(client) == pytest.approx(2.0, abs=0.08)
+
+
+def test_merge_text_omits_empty_chunk_responses() -> None:
+    """Empty text chunks do not create blank transcript lines."""
+    merged = merge_transcripts(
+        ["first chunk", " \n", "last chunk"],
+        [0.0, 300.0, 600.0],
+        "text",
+    )
+
+    assert merged == "first chunk\nlast chunk\n"
+
+
+def test_merge_cues_shifts_only_full_timing_lines() -> None:
+    """SRT and VTT cue times shift, while timestamp-like text stays unchanged."""
+    srt = merge_transcripts(
+        [
+            "1\n00:00:10,000 --> 00:00:11,000\nfirst\n",
+            (
+                "1\n00:00:10,000 --> 00:00:11,000\n"
+                "Keep 00:00:12,000 --> 00:00:13,000 as text.\n"
+            ),
+        ],
+        [0.0, 300.0],
+        "srt",
+    )
+    vtt = merge_transcripts(
+        [
+            "WEBVTT\n\n00:00:10.000 --> 00:00:11.000\nfirst\n",
+            (
+                "WEBVTT\n\n"
+                "00:00:10.000 --> 00:00:11.000 align:start position:20%\n"
+                "Keep 00:00:12.000 --> 00:00:13.000 as text.\n"
+            ),
+        ],
+        [0.0, 300.0],
+        "vtt",
+    )
+
+    assert "00:05:10,000 --> 00:05:11,000" in srt
+    assert "Keep 00:00:12,000 --> 00:00:13,000 as text." in srt
+    assert "00:05:10.000 --> 00:05:11.000 align:start position:20%" in vtt
+    assert "Keep 00:00:12.000 --> 00:00:13.000 as text." in vtt
+
+
 @pytest.mark.parametrize("second_rate", [48_000, 22_050])
 def test_transcribe_file_keeps_audio_across_sample_rate_change(
     second_rate: int,
@@ -218,6 +305,35 @@ def test_transcribe_file_keeps_audio_across_channel_layout_change(
     assert result.status == "written"
     assert client.calls == 1
     assert _submitted_audio_seconds(client) == pytest.approx(4.0, abs=0.12)
+
+
+def test_merge_verbose_json_shifts_dtw_centiseconds_and_keeps_unset_values() -> None:
+    """verbose_json DTW ticks shift in centiseconds but -1 remains unset."""
+    response = json.dumps(
+        {
+            "text": "spoken words",
+            "segments": [
+                {
+                    "id": 0,
+                    "start": 0.1,
+                    "end": 1.0,
+                    "text": "spoken",
+                    "words": [
+                        {"word": "spoken", "start": 0.1, "end": 0.5, "t_dtw": 123},
+                        {"word": "words", "start": 0.5, "end": 1.0, "t_dtw": -1},
+                    ],
+                },
+            ],
+        },
+    )
+
+    merged = json.loads(
+        merge_transcripts([response, response], [0.0, 300.0], "verbose_json"),
+    )
+    words = merged["segments"][1]["words"]
+
+    assert words[0]["t_dtw"] == 30_123
+    assert words[1]["t_dtw"] == -1
 
 
 def _transcribe_joined_mp3(

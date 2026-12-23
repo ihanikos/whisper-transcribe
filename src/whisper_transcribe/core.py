@@ -25,6 +25,12 @@ log = structlog.get_logger()
 _CLOCK_RE = re.compile(r"(?:(\d+):)?(\d+):(\d{2})([.,])(\d{3})")
 # Length of "HH:MM:SS.mmm" after splitting; "MM:SS.mmm" has one part less.
 _CLOCK_WITH_HOURS_PARTS = 4
+_SRT_TIMESTAMP = r"(?:\d+:)?\d{2}:\d{2},\d{3}"
+_VTT_TIMESTAMP = r"(?:\d+:)?\d{2}:\d{2}\.\d{3}"
+_SRT_TIMING_LINE_RE = re.compile(rf"{_SRT_TIMESTAMP} --> {_SRT_TIMESTAMP}")
+_VTT_TIMING_LINE_RE = re.compile(
+    rf"{_VTT_TIMESTAMP} --> {_VTT_TIMESTAMP}(?:[ \t]+[A-Za-z]+:[^\s]+)*",
+)
 
 
 class Transcriber(Protocol):
@@ -146,7 +152,8 @@ def merge_transcripts(
     if response_format in ("vtt", "srt"):
         return _merge_cues(parts, starts, vtt=response_format == "vtt")
     if response_format == "text":
-        return "\n".join(part.strip() for part in parts) + "\n"
+        text_parts = [part.strip() for part in parts if part.strip()]
+        return "\n".join(text_parts) + ("\n" if text_parts else "")
     return _merge_json(parts, starts)
 
 
@@ -158,7 +165,7 @@ def _merge_cues(parts: list[str], starts: list[float], *, vtt: bool) -> str:
         if vtt:
             lines = _drop_vtt_header(lines)
         lines = [
-            _shift_clock_line(line, start) if " --> " in line else line
+            _shift_clock_line(line, start) if _is_timing_line(line, vtt=vtt) else line
             for line in lines
         ]
         blocks.append("\n".join(lines).strip())
@@ -176,6 +183,12 @@ def _drop_vtt_header(lines: list[str]) -> list[str]:
                 return lines[index + 1 :]
         return []
     return lines
+
+
+def _is_timing_line(line: str, *, vtt: bool) -> bool:
+    """Return whether the whole line matches an SRT or WebVTT cue time."""
+    timing_line_re = _VTT_TIMING_LINE_RE if vtt else _SRT_TIMING_LINE_RE
+    return timing_line_re.fullmatch(line) is not None
 
 
 def _renumber_srt(blocks: list[str]) -> list[str]:
@@ -271,8 +284,12 @@ def _shift_segment(segment: dict[str, Any], start: float) -> dict[str, Any]:
             shifted[key] = float(shifted[key]) + start
     words = shifted.get("words")
     if isinstance(words, list):
-        shifted["words"] = [
-            {
+        shifted_words = []
+        for word in words:
+            if not isinstance(word, dict):
+                shifted_words.append(word)
+                continue
+            shifted_word = {
                 **word,
                 **{
                     key: float(word[key]) + start
@@ -280,10 +297,11 @@ def _shift_segment(segment: dict[str, Any], start: float) -> dict[str, Any]:
                     if key in word
                 },
             }
-            if isinstance(word, dict)
-            else word
-            for word in words
-        ]
+            t_dtw = word.get("t_dtw")
+            if isinstance(t_dtw, (int, float)) and t_dtw >= 0:
+                shifted_word["t_dtw"] = round(t_dtw + start * 100)
+            shifted_words.append(shifted_word)
+        shifted["words"] = shifted_words
     return shifted
 
 
