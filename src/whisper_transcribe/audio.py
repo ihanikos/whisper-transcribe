@@ -106,6 +106,55 @@ class _ChunkBuffer:
         return round(boundary * WHISPER_SAMPLE_RATE)
 
 
+class _FrameResampler:
+    """Resample consecutive frames with matching source formats."""
+
+    def __init__(self) -> None:
+        """Start without an active source format."""
+        self.resampler: av.AudioResampler | None = None
+        self.signature: tuple[int, str, str] | None = None
+
+    def append(
+        self,
+        frame: av.AudioFrame,
+        chunk_buffer: _ChunkBuffer,
+        source: Path,
+    ) -> Iterator[tuple[float, bytes]]:
+        """Flush on format changes before appending the next frame."""
+        signature = (frame.sample_rate, frame.layout.name, frame.format.name)
+        if self.resampler is not None and signature != self.signature:
+            yield from self.flush(chunk_buffer, source)
+        if self.resampler is None:
+            self.resampler = _new_resampler()
+            self.signature = signature
+        try:
+            pcm_chunks = _resampled_bytes(self.resampler, frame)
+        except (TypeError, ValueError) as exc:
+            msg = f"failed to resample decoded audio from {source}: {exc}"
+            raise AudioConversionError(msg) from exc
+        for pcm in pcm_chunks:
+            yield from chunk_buffer.append_pcm(pcm)
+
+    def flush(
+        self,
+        chunk_buffer: _ChunkBuffer,
+        source: Path,
+    ) -> Iterator[tuple[float, bytes]]:
+        """Append delayed samples and clear the active source format."""
+        if self.resampler is None:
+            return
+        resampler = self.resampler
+        self.resampler = None
+        self.signature = None
+        try:
+            pcm_chunks = _resampled_bytes(resampler, None)
+        except (TypeError, ValueError) as exc:
+            msg = f"failed to flush decoded audio from {source}: {exc}"
+            raise AudioConversionError(msg) from exc
+        for pcm in pcm_chunks:
+            yield from chunk_buffer.append_pcm(pcm)
+
+
 def iter_wav_chunks(source: Path) -> Iterator[tuple[float, bytes]]:
     """Decode ``source`` once and yield absolute-start, in-memory WAV chunks.
 
@@ -141,7 +190,7 @@ def _iter_stream_chunks(
 ) -> Iterator[tuple[float, bytes]]:
     """Resample decoded packet groups and emit their bounded WAV chunks."""
     chunk_buffer = _ChunkBuffer()
-    resampler: av.AudioResampler | None = None
+    resampler = _FrameResampler()
     saw_decoded_frame = False
     for frames, gap_samples in _iter_packet_results(packets, stream, source):
         if frames:
@@ -151,19 +200,17 @@ def _iter_stream_chunks(
                 chunk_buffer,
                 resampler,
                 round(gap_samples),
+                source,
             )
-            resampler = None
         if not frames:
             continue
-        if resampler is None:
-            resampler = _new_resampler()
-        yield from _append_frames(frames, resampler, chunk_buffer)
+        for frame in frames:
+            yield from resampler.append(frame, chunk_buffer, source)
 
     if not saw_decoded_frame:
         msg = f"{source} contains no decodable audio"
         raise AudioConversionError(msg)
-    if resampler is not None:
-        yield from _flush_resampler(resampler, chunk_buffer)
+    yield from resampler.flush(chunk_buffer, source)
     if not chunk_buffer.has_samples:
         msg = f"{source} contains no decodable audio"
         raise AudioConversionError(msg)
@@ -220,33 +267,13 @@ def _decode_packet(
 
 def _append_gap(
     chunk_buffer: _ChunkBuffer,
-    resampler: av.AudioResampler | None,
+    resampler: _FrameResampler,
     samples: int,
+    source: Path,
 ) -> Iterator[tuple[float, bytes]]:
     """Flush delayed PCM before appending the missing packet duration."""
-    if resampler is not None:
-        yield from _flush_resampler(resampler, chunk_buffer)
+    yield from resampler.flush(chunk_buffer, source)
     yield from chunk_buffer.append_silence(samples)
-
-
-def _append_frames(
-    frames: list[av.AudioFrame],
-    resampler: av.AudioResampler,
-    chunk_buffer: _ChunkBuffer,
-) -> Iterator[tuple[float, bytes]]:
-    """Resample decoded frames into the bounded PCM chunk buffer."""
-    for frame in frames:
-        for pcm in _resampled_bytes(resampler, frame):
-            yield from chunk_buffer.append_pcm(pcm)
-
-
-def _flush_resampler(
-    resampler: av.AudioResampler,
-    chunk_buffer: _ChunkBuffer,
-) -> Iterator[tuple[float, bytes]]:
-    """Append all output delayed inside the resampler."""
-    for pcm in _resampled_bytes(resampler, None):
-        yield from chunk_buffer.append_pcm(pcm)
 
 
 def _new_resampler() -> av.AudioResampler:

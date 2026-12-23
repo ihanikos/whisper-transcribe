@@ -23,22 +23,25 @@ def write_mp3(
     segments: list[tuple[float, bool]],
     *,
     bit_rate: int | None = None,
+    sample_rate: int = RATE,
+    layout: str = "mono",
 ) -> float:
-    """Write an mp3 of ``(seconds, silent)`` segments and return its duration."""
+    """Write an MP3 of ``(seconds, silent)`` segments and return its duration."""
     container = av.open(str(path), "w")
-    stream = container.add_stream("libmp3lame", rate=RATE)
-    stream.codec_context.layout = "mono"
+    stream = container.add_stream("libmp3lame", rate=sample_rate)
+    stream.codec_context.layout = layout
     if bit_rate is not None:
         stream.codec_context.bit_rate = bit_rate
+    channels = len(av.AudioLayout(layout).channels)
     total_samples = 0
     for seconds, silent in segments:
-        segment_samples = int(seconds * RATE)
+        segment_samples = int(seconds * sample_rate)
         for offset in range(0, segment_samples, _FRAME_SAMPLES):
             samples = min(_FRAME_SAMPLES, segment_samples - offset)
-            chunk = _pcm(samples, silent=silent, offset=offset)
-            frame = av.AudioFrame(format="s16", layout="mono", samples=samples)
+            chunk = _pcm(samples, silent=silent, offset=offset, channels=channels)
+            frame = av.AudioFrame(format="s16", layout=layout, samples=samples)
             frame.planes[0].update(chunk)
-            frame.sample_rate = RATE
+            frame.sample_rate = sample_rate
             frame.pts = total_samples + offset
             for packet in stream.encode(frame):
                 container.mux(packet)
@@ -46,7 +49,7 @@ def write_mp3(
     for packet in stream.encode(None):
         container.mux(packet)
     container.close()
-    return total_samples / RATE
+    return total_samples / sample_rate
 
 
 def corrupt_mp3_packets(
@@ -74,11 +77,16 @@ def corrupt_mp3_packets(
     return len(packets)
 
 
-def _pcm(count: int, *, silent: bool, offset: int) -> bytes:
+def _pcm(count: int, *, silent: bool, offset: int, channels: int) -> bytes:
     """Return square-wave PCM, or silence, for one encoder frame."""
     if silent:
-        return bytes(count * 2)
-    return _square_wave_chunk(count, offset)
+        return bytes(count * channels * 2)
+    mono = _square_wave_chunk(count, offset)
+    if channels == 1:
+        return mono
+    return b"".join(
+        mono[index : index + 2] * channels for index in range(0, len(mono), 2)
+    )
 
 
 def _square_wave_chunk(count: int, offset: int) -> bytes:

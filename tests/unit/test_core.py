@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import json
+import struct
 from typing import TYPE_CHECKING
 
 import pytest
 import structlog.testing
 
 from tests.mp3gen import corrupt_mp3_packets, write_mp3
-from whisper_transcribe.audio import AudioConversionError
+from whisper_transcribe.audio import (
+    WAV_HEADER_SIZE,
+    WHISPER_SAMPLE_RATE,
+    AudioConversionError,
+)
 from whisper_transcribe.client import TranscriptionError
 from whisper_transcribe.core import (
+    FileResult,
     TranscribeOptions,
     find_mp3s,
     merge_transcripts,
@@ -44,6 +50,30 @@ class FakeClient:
         """Return the canned VTT string."""
         self.calls += 1
         return CANNED_VTT
+
+
+class CapturingClient(FakeClient):
+    """Keep request bytes so real input audio can be checked end to end."""
+
+    def __init__(self) -> None:
+        """Initialize the call counter and captured requests."""
+        super().__init__()
+        self.audio: list[bytes] = []
+
+    def transcribe(
+        self,
+        audio: bytes,
+        *,
+        response_format: str = "vtt",
+        temperature: float = 0.0,
+    ) -> str:
+        """Capture the submitted WAV and return the canned response."""
+        self.audio.append(audio)
+        return super().transcribe(
+            audio,
+            response_format=response_format,
+            temperature=temperature,
+        )
 
 
 class ChunkVTTClient:
@@ -156,6 +186,67 @@ def test_transcribe_file_keeps_short_mp3_in_one_verbatim_response(
     assert result.status == "written"
     assert client.calls == 1
     assert result.output.read_text() == CANNED_VTT
+
+
+@pytest.mark.parametrize("second_rate", [48_000, 22_050])
+def test_transcribe_file_keeps_audio_across_sample_rate_change(
+    second_rate: int,
+    tmp_path: Path,
+) -> None:
+    """A joined MP3 with two sample rates reaches the client in full."""
+    result, client = _transcribe_joined_mp3(
+        tmp_path,
+        first_rate=44_100,
+        second_rate=second_rate,
+    )
+
+    assert result.status == "written"
+    assert client.calls == 1
+    assert _submitted_audio_seconds(client) == pytest.approx(4.0, abs=0.12)
+
+
+def test_transcribe_file_keeps_audio_across_channel_layout_change(
+    tmp_path: Path,
+) -> None:
+    """A joined mono and stereo MP3 reaches the client in full."""
+    result, client = _transcribe_joined_mp3(
+        tmp_path,
+        first_layout="mono",
+        second_layout="stereo",
+    )
+
+    assert result.status == "written"
+    assert client.calls == 1
+    assert _submitted_audio_seconds(client) == pytest.approx(4.0, abs=0.12)
+
+
+def _transcribe_joined_mp3(
+    tmp_path: Path,
+    *,
+    first_rate: int = 44_100,
+    second_rate: int = 44_100,
+    first_layout: str = "mono",
+    second_layout: str = "mono",
+) -> tuple[FileResult, CapturingClient]:
+    """Join real MP3 segments with different input formats and transcribe."""
+    first = tmp_path / "first.mp3"
+    second = tmp_path / "second.mp3"
+    joined = tmp_path / "joined.mp3"
+    write_mp3(first, [(2.0, False)], sample_rate=first_rate, layout=first_layout)
+    write_mp3(second, [(2.0, False)], sample_rate=second_rate, layout=second_layout)
+    joined.write_bytes(first.read_bytes() + second.read_bytes())
+    client = CapturingClient()
+    result = transcribe_file(joined, client, TranscribeOptions())
+    return result, client
+
+
+def _submitted_audio_seconds(client: CapturingClient) -> float:
+    """Return the duration encoded in captured 16 kHz mono WAV requests."""
+    return sum(
+        struct.unpack_from("<I", audio, WAV_HEADER_SIZE - 4)[0]
+        / (WHISPER_SAMPLE_RATE * 2)
+        for audio in client.audio
+    )
 
 
 def test_transcribe_file_skips_existing_output(
