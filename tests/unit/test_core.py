@@ -232,9 +232,25 @@ def _transcribe_joined_mp3(
     first = tmp_path / "first.mp3"
     second = tmp_path / "second.mp3"
     joined = tmp_path / "joined.mp3"
-    write_mp3(first, [(2.0, False)], sample_rate=first_rate, layout=first_layout)
-    write_mp3(second, [(2.0, False)], sample_rate=second_rate, layout=second_layout)
-    joined.write_bytes(first.read_bytes() + second.read_bytes())
+    write_mp3(
+        first,
+        [(2.0, False)],
+        audio_format=(first_rate, first_layout),
+        include_metadata=False,
+    )
+    write_mp3(
+        second,
+        [(2.0, False)],
+        audio_format=(second_rate, second_layout),
+        include_metadata=False,
+    )
+    first_bytes = first.read_bytes()
+    second_bytes = second.read_bytes()
+    assert not first_bytes.startswith(b"ID3")
+    assert not second_bytes.startswith(b"ID3")
+    assert not any(marker in first_bytes[:1024] for marker in (b"Xing", b"Info"))
+    assert not any(marker in second_bytes[:1024] for marker in (b"Xing", b"Info"))
+    joined.write_bytes(first_bytes + second_bytes)
     client = CapturingClient()
     result = transcribe_file(joined, client, TranscribeOptions())
     return result, client

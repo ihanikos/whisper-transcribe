@@ -23,11 +23,19 @@ def write_mp3(
     segments: list[tuple[float, bool]],
     *,
     bit_rate: int | None = None,
-    sample_rate: int = RATE,
-    layout: str = "mono",
+    audio_format: tuple[int, str] = (RATE, "mono"),
+    include_metadata: bool = True,
 ) -> float:
     """Write an MP3 of ``(seconds, silent)`` segments and return its duration."""
-    container = av.open(str(path), "w")
+    sample_rate, layout = audio_format
+    container = av.open(
+        str(path),
+        "w",
+        options={
+            "write_xing": str(int(include_metadata)),
+            "id3v2_version": "4" if include_metadata else "0",
+        },
+    )
     stream = container.add_stream("libmp3lame", rate=sample_rate)
     stream.codec_context.layout = layout
     if bit_rate is not None:
