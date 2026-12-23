@@ -62,15 +62,18 @@ class WhisperClient:
             raise TranscriptionError(msg)
         content_type = response.headers.get("content-type", "")
         if content_type.split(";", maxsplit=1)[0].strip().lower() == "application/json":
+            if response_format in ("srt", "vtt", "text"):
+                msg = "unexpected application/json response for textual output"
+                raise TranscriptionError(msg)
             error_payload: object
             try:
                 error_payload = json.loads(response.text)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 error_payload = None
             if (
                 isinstance(error_payload, dict)
-                and "error" in error_payload
-                and "text" not in error_payload
+                and error_payload.get("error") is not None
+                and not error_payload.get("text")
             ):
                 msg = f"whisper server returned an error: {error_payload['error']}"
                 raise TranscriptionError(msg)

@@ -37,14 +37,11 @@ def test_transcribe_raises_on_non_200() -> None:
         client.transcribe(FAKE_WAV)
 
 
-@pytest.mark.parametrize(
-    "response_format",
-    ["json", "verbose_json", "srt", "vtt", "text"],
-)
-def test_transcribe_raises_on_json_error_body_for_every_format(
+@pytest.mark.parametrize("response_format", ["json", "verbose_json"])
+def test_transcribe_raises_on_json_error_body_for_json_formats(
     response_format: str,
 ) -> None:
-    """A JSON error body cannot be mistaken for any transcript format."""
+    """A JSON error body without transcript text is rejected."""
 
     def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
         return httpx.Response(200, json={"error": "inference failed"})
@@ -52,6 +49,54 @@ def test_transcribe_raises_on_json_error_body_for_every_format(
     client = _make_client(httpx.MockTransport(handler))
     with pytest.raises(TranscriptionError, match="inference failed"):
         client.transcribe(FAKE_WAV, response_format=response_format)
+
+
+@pytest.mark.parametrize("response_format", ["json", "verbose_json"])
+def test_transcribe_rejects_error_with_empty_json_text(response_format: str) -> None:
+    """A JSON error with empty text is still a server failure."""
+
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        return httpx.Response(200, json={"error": "boom", "text": ""})
+
+    client = _make_client(httpx.MockTransport(handler))
+    with pytest.raises(TranscriptionError, match="boom"):
+        client.transcribe(FAKE_WAV, response_format=response_format)
+
+
+@pytest.mark.parametrize("response_format", ["srt", "vtt", "text"])
+def test_transcribe_rejects_json_body_for_textual_formats(
+    response_format: str,
+) -> None:
+    """JSON content is not a transcript response for text-based formats."""
+
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        return httpx.Response(200, json={"status": "ok"})
+
+    client = _make_client(httpx.MockTransport(handler))
+    with pytest.raises(TranscriptionError, match="application/json"):
+        client.transcribe(FAKE_WAV, response_format=response_format)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["deeply nested", "oversized integer"],
+)
+def test_transcribe_returns_json_for_core_validation(kind: str) -> None:
+    """Unparseable JSON bodies reach core validation without leaking parser errors."""
+    if kind == "deeply nested":
+        body = '{"text":"x","segments":' + "[" * 200_000 + "0" + "]" * 200_000 + "}"
+    else:
+        body = '{"text":"x","duration":' + "9" * 5_000 + "}"
+
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        return httpx.Response(
+            200,
+            text=body,
+            headers={"content-type": "application/json"},
+        )
+
+    client = _make_client(httpx.MockTransport(handler))
+    assert client.transcribe(FAKE_WAV, response_format="json") == body
 
 
 def test_transcribe_raises_on_connection_error() -> None:

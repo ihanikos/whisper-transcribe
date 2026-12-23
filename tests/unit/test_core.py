@@ -211,6 +211,7 @@ def test_transcribe_file_writes_only_the_transcript(
     assert result.status == "written"
     assert result.output.suffix == ".vtt"
     assert result.output.read_text() == CANNED_VTT
+    assert result.output.read_bytes() == CANNED_VTT.encode("utf-8")
     assert len(files_written) == 2  # mp3 + vtt only
 
 
@@ -467,6 +468,59 @@ def test_merge_json_rejects_unexpected_segment_shapes(response: str) -> None:
     """Malformed JSON segment and timing shapes become transcription errors."""
     with pytest.raises(TranscriptionError):
         merge_transcripts([response], [0.0], "verbose_json")
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["deeply nested", "oversized integer"],
+)
+def test_merge_json_reports_unreadable_responses_as_transcription_errors(
+    kind: str,
+) -> None:
+    """Deep and oversized JSON values fail as per-file transcription errors."""
+    if kind == "deeply nested":
+        response = '{"text":"x","segments":' + "[" * 200_000 + "0" + "]" * 200_000 + "}"
+    else:
+        response = '{"text":"x","duration":' + "9" * 5_000 + "}"
+    with pytest.raises(TranscriptionError, match="malformed JSON"):
+        merge_transcripts([response], [0.0], "verbose_json")
+
+
+def test_transcribe_file_rejects_unencodable_merged_text_before_writing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A lone surrogate fails the file without creating a partial transcript."""
+    monkeypatch.setattr(
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: FakeChunkStream(
+            [(0.0, b"\x00" * 46), (300.0, b"\x00" * 46)],
+            600.0,
+        ),
+    )
+
+    class SurrogateClient:
+        def __init__(self) -> None:
+            self.responses = [json.dumps({"text": "a\ud83d b"}), '{"text":"later"}']
+
+        def transcribe(
+            self,
+            audio: bytes,  # noqa: ARG002
+            *,
+            response_format: str = "json",  # noqa: ARG002
+            temperature: float = 0.0,  # noqa: ARG002
+        ) -> str:
+            return self.responses.pop(0)
+
+    mp3 = tmp_path / "surrogate.mp3"
+    mp3.touch()
+    with pytest.raises(TranscriptionError, match="cannot be encoded as UTF-8"):
+        transcribe_file(
+            mp3,
+            SurrogateClient(),
+            TranscribeOptions(response_format="json"),
+        )
+    assert not (tmp_path / "surrogate.json").exists()
 
 
 @pytest.mark.parametrize("response_format", ["json", "verbose_json"])

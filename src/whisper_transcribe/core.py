@@ -133,7 +133,12 @@ def transcribe_file(
         options.response_format,
         duration_seconds=chunks.duration_seconds,
     )
-    output.write_text(transcript, encoding="utf-8")
+    try:
+        transcript_bytes = transcript.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        msg = f"{mp3_path} transcript cannot be encoded as UTF-8"
+        raise TranscriptionError(msg) from exc
+    output.write_bytes(transcript_bytes)
     return FileResult(mp3_path, output, "written")
 
 
@@ -297,7 +302,7 @@ def _parse_json_response(part: str) -> dict[str, Any]:
     """Parse and validate a whisper.cpp JSON response."""
     try:
         data = json.loads(part)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         msg = "whisper server returned malformed JSON"
         raise TranscriptionError(msg) from exc
     if not isinstance(data, dict):
