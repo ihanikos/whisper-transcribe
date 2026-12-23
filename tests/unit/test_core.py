@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import json
 import struct
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
-import av
 import pytest
 import structlog.testing
 
@@ -28,6 +27,7 @@ from whisper_transcribe.core import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 CANNED_VTT = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello world.\n"
@@ -115,12 +115,49 @@ class FailingClient:
         raise TranscriptionError(msg)
 
 
+class FakeChunkStream:
+    """Yield stub chunks and expose the source timeline length."""
+
+    def __init__(
+        self,
+        chunks: list[tuple[float, bytes]],
+        duration_seconds: float | None,
+    ) -> None:
+        """Store chunk offsets and optional full recording duration."""
+        self.chunks = chunks
+        self.duration_seconds = duration_seconds
+
+    def __iter__(self) -> Iterator[tuple[float, bytes]]:
+        """Iterate over the configured chunk requests."""
+        return iter(self.chunks)
+
+
+class FixedResponseClient:
+    """Return a response body unchanged for every request."""
+
+    def __init__(self, response: str) -> None:
+        """Store the response and initialize the call counter."""
+        self.response = response
+        self.calls = 0
+
+    def transcribe(
+        self,
+        audio: bytes,  # noqa: ARG002
+        *,
+        response_format: str = "vtt",  # noqa: ARG002
+        temperature: float = 0.0,  # noqa: ARG002
+    ) -> str:
+        """Return the configured response and count the request."""
+        self.calls += 1
+        return self.response
+
+
 @pytest.fixture()
 def _short_file(monkeypatch: pytest.MonkeyPatch) -> None:
     """Provide one in-memory audio chunk to core orchestration tests."""
     monkeypatch.setattr(
         "whisper_transcribe.core.iter_wav_chunks",
-        lambda _p: iter([(0.0, b"\x00" * 46)]),
+        lambda _p: FakeChunkStream([(0.0, b"\x00" * 46)], 1.0),
     )
 
 
@@ -190,7 +227,6 @@ def test_transcribe_file_keeps_short_mp3_in_one_verbatim_response(
 
 
 def test_transcribe_file_keeps_audio_with_non_utf8_metadata(
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     """A real MP3 with invalid UTF-8 metadata still sends all its audio."""
@@ -209,20 +245,6 @@ def test_transcribe_file_keeps_audio_with_non_utf8_metadata(
     )
     mp3.write_bytes(id3_header + frame + mp3.read_bytes())
 
-    current_open = av.open
-
-    def legacy_metadata_open(
-        file: str,
-        *,
-        metadata_errors: str,
-    ) -> av.container.InputContainer:
-        if metadata_errors != "ignore":
-            encoding = "utf-8"
-            raise UnicodeDecodeError(encoding, b"\xff", 0, 1, "invalid start byte")
-        return cast("av.container.InputContainer", current_open(file))
-
-    monkeypatch.setattr(av, "__version__", "18.1.0")
-    monkeypatch.setattr(av, "open", legacy_metadata_open)
     client = CapturingClient()
 
     result = transcribe_file(mp3, client, TranscribeOptions())
@@ -273,6 +295,132 @@ def test_merge_cues_shifts_only_full_timing_lines() -> None:
     assert "Keep 00:00:12,000 --> 00:00:13,000 as text." in srt
     assert "00:05:10.000 --> 00:05:11.000 align:start position:20%" in vtt
     assert "Keep 00:00:12.000 --> 00:00:13.000 as text." in vtt
+
+
+@pytest.mark.parametrize(
+    ("response_format", "response"),
+    [
+        (
+            "vtt",
+            "WEBVTT\n\n00:00:40.000 --> 00:00:41.000\nspoken\n",
+        ),
+        ("srt", "1\n00:00:40,000 --> 00:00:41,000\nspoken\n"),
+        (
+            "verbose_json",
+            json.dumps(
+                {
+                    "text": "spoken",
+                    "duration": 300.0,
+                    "segments": [{"id": 0, "start": 40.0, "end": 41.0}],
+                },
+            ),
+        ),
+    ],
+)
+def test_transcribe_file_shifts_single_chunk_after_initial_gap(
+    response_format: str,
+    response: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A lone response starting after a skipped gap gets absolute timestamps."""
+    monkeypatch.setattr(
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: FakeChunkStream([(300.0, b"\x00" * 46)], 600.0),
+    )
+    mp3 = tmp_path / "initial-gap.mp3"
+    mp3.touch()
+    client = FixedResponseClient(response)
+
+    result = transcribe_file(
+        mp3,
+        client,
+        TranscribeOptions(response_format=response_format),
+    )
+
+    assert result.status == "written"
+    assert client.calls == 1
+    if response_format == "verbose_json":
+        merged = json.loads(result.output.read_text())
+        assert merged["segments"][0]["start"] == 340.0
+        assert merged["duration"] == 600.0
+    else:
+        separator = "," if response_format == "srt" else "."
+        transcript = result.output.read_text()
+        assert f"00:05:40{separator}000 --> 00:05:41{separator}000" in transcript
+
+
+def test_transcribe_file_reports_full_duration_across_packet_gaps(
+    tmp_path: Path,
+) -> None:
+    """verbose_json duration includes skipped initial, middle and trailing gaps."""
+    mp3 = tmp_path / "gapped-duration.mp3"
+    write_mp3(mp3, [(900.0, False)], audio_format=(8_000, "mono"))
+    assert corrupt_mp3_packets(mp3, start=0.0, end=340.0) > 0
+    assert corrupt_mp3_packets(mp3, start=360.0, end=800.0) > 0
+    assert corrupt_mp3_packets(mp3, start=810.0, end=900.0) > 0
+    client = FixedResponseClient(
+        json.dumps({"text": "spoken", "duration": 10.0, "segments": []}),
+    )
+
+    result = transcribe_file(
+        mp3,
+        client,
+        TranscribeOptions(response_format="verbose_json"),
+    )
+
+    assert result.status == "written"
+    assert client.calls >= 1
+    assert json.loads(result.output.read_text())["duration"] == pytest.approx(
+        900.0,
+        abs=0.3,
+    )
+
+
+def test_transcribe_file_reports_trailing_gap_after_last_sent_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A skipped trailing gap contributes to a single chunk's JSON duration."""
+    monkeypatch.setattr(
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: FakeChunkStream([(0.0, b"\x00" * 46)], 600.0),
+    )
+    mp3 = tmp_path / "trailing-gap.mp3"
+    mp3.touch()
+    client = FixedResponseClient(
+        json.dumps({"text": "spoken", "duration": 20.0, "segments": []}),
+    )
+
+    result = transcribe_file(
+        mp3,
+        client,
+        TranscribeOptions(response_format="verbose_json"),
+    )
+
+    assert client.calls == 1
+    assert json.loads(result.output.read_text())["duration"] == 600.0
+
+
+def test_merge_cues_omits_empty_chunks_and_keeps_empty_vtt_header() -> None:
+    """Empty SRT/VTT chunks add no blank blocks and empty VTT stays valid."""
+    srt = merge_transcripts(
+        ["", "1\n00:00:10,000 --> 00:00:11,000\nspoken\n"],
+        [0.0, 300.0],
+        "srt",
+    )
+    vtt = merge_transcripts(
+        ["WEBVTT\n\n", "WEBVTT\n\n00:00:10.000 --> 00:00:11.000\nspoken\n"],
+        [0.0, 300.0],
+        "vtt",
+    )
+    empty_vtt = merge_transcripts(["", "WEBVTT\n\n"], [0.0, 300.0], "vtt")
+    empty_srt = merge_transcripts(["", ""], [0.0, 300.0], "srt")
+
+    assert srt == "1\n00:05:10,000 --> 00:05:11,000\nspoken\n"
+    assert vtt == "WEBVTT\n\n00:05:10.000 --> 00:05:11.000\nspoken\n"
+    assert empty_vtt == "WEBVTT\n\n"
+    assert empty_srt == ""
 
 
 @pytest.mark.parametrize("second_rate", [48_000, 22_050])
@@ -416,8 +564,9 @@ def test_transcribe_file_merges_chunks_with_shifted_timestamps(
     """Chunk responses are merged with timestamps shifted by chunk start."""
     monkeypatch.setattr(
         "whisper_transcribe.core.iter_wav_chunks",
-        lambda _p: iter(
+        lambda _p: FakeChunkStream(
             [(0.0, b"\x00" * 46), (300.0, b"\x00" * 46)],
+            600.0,
         ),
     )
     mp3 = tmp_path / "long.mp3"
@@ -440,8 +589,9 @@ def test_transcribe_file_failure_mid_chunks_leaves_no_output(
     """A chunk failure fails the file and writes no partial transcript."""
     monkeypatch.setattr(
         "whisper_transcribe.core.iter_wav_chunks",
-        lambda _p: iter(
+        lambda _p: FakeChunkStream(
             [(0.0, b"\x00" * 46), (300.0, b"\x00" * 46)],
+            600.0,
         ),
     )
     mp3 = tmp_path / "long.mp3"
@@ -520,8 +670,8 @@ def test_merge_transcripts_json_joins_text_without_segments() -> None:
     assert merged == {"text": "first chunk second chunk"}
 
 
-def test_merge_transcripts_verbose_json_shifts_segments_and_word_times() -> None:
-    """verbose_json durations, segment IDs, and word times cover all chunks."""
+def test_merge_transcripts_verbose_json_uses_latest_absolute_chunk_end() -> None:
+    """verbose_json duration follows absolute chunk ends, including gaps."""
     first = json.dumps(
         {
             "task": "transcribe",
@@ -560,7 +710,7 @@ def test_merge_transcripts_verbose_json_shifts_segments_and_word_times() -> None
         merge_transcripts([first, second], [0.0, 300.0], "verbose_json"),
     )
     assert merged["text"] == "first second"
-    assert merged["duration"] == 5.0
+    assert merged["duration"] == 303.0
     assert [segment["id"] for segment in merged["segments"]] == [0, 1]
     assert merged["segments"][1]["start"] == 300.3
     assert merged["segments"][1]["end"] == 301.4
@@ -593,8 +743,9 @@ def test_transcribe_directory_records_malformed_json_response(
     """A malformed chunk response marks its file failed and keeps the batch running."""
     monkeypatch.setattr(
         "whisper_transcribe.core.iter_wav_chunks",
-        lambda _p: iter(
+        lambda _p: FakeChunkStream(
             [(0.0, b"\x00" * 46), (300.0, b"\x00" * 46)],
+            600.0,
         ),
     )
 

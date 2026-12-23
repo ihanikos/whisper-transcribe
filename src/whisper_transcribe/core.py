@@ -113,7 +113,8 @@ def transcribe_file(
     log.info("chunking", file=str(mp3_path))
     parts: list[str] = []
     starts: list[float] = []
-    for start, wav_bytes in iter_wav_chunks(mp3_path):
+    chunks = iter_wav_chunks(mp3_path)
+    for start, wav_bytes in chunks:
         parts.append(
             client.transcribe(
                 wav_bytes,
@@ -129,6 +130,7 @@ def transcribe_file(
         parts,
         starts,
         options.response_format,
+        duration_seconds=chunks.duration_seconds,
     )
     output.write_text(transcript, encoding="utf-8")
     return FileResult(mp3_path, output, "written")
@@ -138,23 +140,33 @@ def merge_transcripts(
     parts: list[str],
     starts: list[float],
     response_format: str,
+    *,
+    duration_seconds: float | None = None,
 ) -> str:
     """Merge per-chunk server responses into one transcript.
 
     Timestamps in each part are shifted forward by the chunk's start offset
-    so they point at file-absolute positions. A single part is returned
-    verbatim.
+    so they point at file-absolute positions. A response starting at zero is
+    returned verbatim when its format and duration need no adjustment.
     """
-    if len(parts) == 1:
+    if len(parts) == 1 and starts[0] == 0 and parts[0].strip():
         if response_format in ("json", "verbose_json"):
-            _parse_json_response(parts[0])
-        return parts[0]
+            response = _parse_json_response(parts[0])
+            response_duration = response.get("duration")
+            if (
+                duration_seconds is None
+                or not isinstance(response_duration, (int, float))
+                or response_duration == duration_seconds
+            ):
+                return parts[0]
+        else:
+            return parts[0]
     if response_format in ("vtt", "srt"):
         return _merge_cues(parts, starts, vtt=response_format == "vtt")
     if response_format == "text":
         text_parts = [part.strip() for part in parts if part.strip()]
         return "\n".join(text_parts) + ("\n" if text_parts else "")
-    return _merge_json(parts, starts)
+    return _merge_json(parts, starts, duration_seconds=duration_seconds)
 
 
 def _merge_cues(parts: list[str], starts: list[float], *, vtt: bool) -> str:
@@ -168,9 +180,13 @@ def _merge_cues(parts: list[str], starts: list[float], *, vtt: bool) -> str:
             _shift_clock_line(line, start) if _is_timing_line(line, vtt=vtt) else line
             for line in lines
         ]
-        blocks.append("\n".join(lines).strip())
+        block = "\n".join(lines).strip()
+        if block:
+            blocks.append(block)
     if not vtt:
         blocks = _renumber_srt(blocks)
+    if not blocks:
+        return "WEBVTT\n\n" if vtt else ""
     body = "\n\n".join(blocks) + "\n"
     return f"WEBVTT\n\n{body}" if vtt else body
 
@@ -235,7 +251,12 @@ def _seconds_to_clock(total: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
 
 
-def _merge_json(parts: list[str], starts: list[float]) -> str:
+def _merge_json(
+    parts: list[str],
+    starts: list[float],
+    *,
+    duration_seconds: float | None = None,
+) -> str:
     """Merge json / verbose_json chunk responses into one object.
 
     Shifts segment and word times, combines text, sums durations, and resequences
@@ -245,11 +266,11 @@ def _merge_json(parts: list[str], starts: list[float]) -> str:
     merged = dict(responses[0])
     segments: list[Any] = []
     texts: list[str] = []
-    durations: list[float] = []
+    chunk_ends: list[float] = []
     for data, start in zip(responses, starts, strict=True):
         texts.append(str(data.get("text", "")))
         if isinstance(data.get("duration"), (int, float)):
-            durations.append(float(data["duration"]))
+            chunk_ends.append(start + float(data["duration"]))
         for segment in data.get("segments") or []:
             shifted = _shift_segment(segment, start)
             if "id" in shifted:
@@ -258,8 +279,10 @@ def _merge_json(parts: list[str], starts: list[float]) -> str:
     merged["text"] = " ".join(text.strip() for text in texts if text.strip())
     if segments:
         merged["segments"] = segments
-    if durations:
-        merged["duration"] = sum(durations)
+    if chunk_ends:
+        merged["duration"] = (
+            duration_seconds if duration_seconds is not None else max(chunk_ends)
+        )
     return json.dumps(merged, ensure_ascii=False, indent=2)
 
 

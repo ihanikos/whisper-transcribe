@@ -24,7 +24,6 @@ WHISPER_SAMPLE_RATE = 16_000
 CHUNK_SECONDS = 300.0
 CHUNK_TOLERANCE = 30.0
 MAX_CHUNK_SECONDS = CHUNK_SECONDS + 2 * CHUNK_TOLERANCE
-PYAV_METADATA_ERRORS_REMOVED_MAJOR = 19
 
 # Silence detection: peak absolute amplitude below threshold (16-bit PCM,
 # ~ -36 dBFS) sustained for at least SILENCE_MIN_SECONDS.
@@ -183,7 +182,28 @@ class _FrameResampler:
             yield from chunk_buffer.append_pcm(pcm)
 
 
-def iter_wav_chunks(source: Path) -> Iterator[tuple[float, bytes]]:
+class _AudioChunkStream:
+    """One-pass audio chunks with the decoded file's final timeline length."""
+
+    def __init__(self, source: Path) -> None:
+        """Create a stream whose total duration is set when decoding ends."""
+        self.duration_seconds: float | None = None
+        self._chunks = _iter_wav_chunks(source, self)
+
+    def __iter__(self) -> Iterator[tuple[float, bytes]]:
+        """Return the one-shot chunk iterator."""
+        return self._chunks
+
+
+def iter_wav_chunks(source: Path) -> _AudioChunkStream:
+    """Decode once into bounded chunks and retain the full timeline duration."""
+    return _AudioChunkStream(source)
+
+
+def _iter_wav_chunks(
+    source: Path,
+    chunk_stream: _AudioChunkStream,
+) -> Iterator[tuple[float, bytes]]:
     """Decode ``source`` once and yield absolute-start, in-memory WAV chunks.
 
     Decoded PCM stays in a bounded buffer while the MP3 demuxer and decoder
@@ -191,13 +211,7 @@ def iter_wav_chunks(source: Path) -> Iterator[tuple[float, bytes]]:
     their packet duration, preserving timestamps for later audio.
     """
     try:
-        open_options: dict[str, str] = {}
-        if (
-            int(av.__version__.split(".", maxsplit=1)[0])
-            < PYAV_METADATA_ERRORS_REMOVED_MAJOR
-        ):
-            open_options["metadata_errors"] = "ignore"
-        with av.open(str(source), **open_options) as container:  # type: ignore[call-overload]
+        with av.open(str(source)) as container:
             if not container.streams.audio:
                 msg = f"{source} contains no audio stream"
                 raise AudioConversionError(msg)
@@ -210,6 +224,7 @@ def iter_wav_chunks(source: Path) -> Iterator[tuple[float, bytes]]:
                 source,
                 container.demux(stream),
                 stream,
+                chunk_stream,
             )
 
     except av.FFmpegError as exc:
@@ -221,6 +236,7 @@ def _iter_stream_chunks(
     source: Path,
     packets: Iterator[av.Packet[AudioStream]],
     stream: AudioStream,
+    chunk_stream: _AudioChunkStream,
 ) -> Iterator[tuple[float, bytes]]:
     """Resample decoded packet groups and emit their bounded WAV chunks."""
     chunk_buffer = _ChunkBuffer()
@@ -248,6 +264,7 @@ def _iter_stream_chunks(
     if not chunk_buffer.has_samples:
         msg = f"{source} contains no decodable audio"
         raise AudioConversionError(msg)
+    chunk_stream.duration_seconds = chunk_buffer.total_samples / WHISPER_SAMPLE_RATE
     yield from chunk_buffer.finish()
 
 
