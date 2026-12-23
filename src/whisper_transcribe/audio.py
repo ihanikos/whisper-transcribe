@@ -187,12 +187,12 @@ class _AudioChunkStream:
 
     def __init__(self, source: Path) -> None:
         """Create a stream whose total duration is set when decoding ends."""
+        self._source = source
         self.duration_seconds: float | None = None
-        self._chunks = _iter_wav_chunks(source, self)
 
     def __iter__(self) -> Iterator[tuple[float, bytes]]:
-        """Return the one-shot chunk iterator."""
-        return self._chunks
+        """Create a one-shot iterator without retaining its generator."""
+        return _iter_wav_chunks(self._source, self)
 
 
 def iter_wav_chunks(source: Path) -> _AudioChunkStream:

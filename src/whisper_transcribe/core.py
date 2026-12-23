@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -156,7 +157,12 @@ def merge_transcripts(
             if (
                 duration_seconds is None
                 or not isinstance(response_duration, (int, float))
-                or response_duration == duration_seconds
+                or math.isclose(
+                    response_duration,
+                    duration_seconds,
+                    rel_tol=0.0,
+                    abs_tol=0.001,
+                )
             ):
                 return parts[0]
         else:

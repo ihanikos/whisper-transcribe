@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import struct
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
+import av
 import pytest
 import structlog.testing
 
 from tests.mp3gen import corrupt_mp3_packets, write_mp3
 from whisper_transcribe.audio import (
+    MAX_CHUNK_SECONDS,
     WAV_HEADER_SIZE,
     WHISPER_SAMPLE_RATE,
     AudioConversionError,
@@ -350,6 +353,34 @@ def test_transcribe_file_shifts_single_chunk_after_initial_gap(
         assert f"00:05:40{separator}000 --> 00:05:41{separator}000" in transcript
 
 
+def test_transcribe_file_preserves_single_verbose_json_with_float32_duration(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A float32-rounded duration does not rebuild a single JSON response."""
+    full_duration = 123.456
+    response_duration = struct.unpack("<f", struct.pack("<f", full_duration))[0]
+    assert response_duration != full_duration
+    response = json.dumps(
+        {"text": "spoken", "duration": response_duration, "segments": []},
+        separators=(",", ":"),
+    )
+    monkeypatch.setattr(
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: FakeChunkStream([(0.0, b"\x00" * 46)], full_duration),
+    )
+    mp3 = tmp_path / "float32-duration.mp3"
+    mp3.touch()
+
+    result = transcribe_file(
+        mp3,
+        FixedResponseClient(response),
+        TranscribeOptions(response_format="verbose_json"),
+    )
+
+    assert result.output.read_text() == response
+
+
 def test_transcribe_file_reports_full_duration_across_packet_gaps(
     tmp_path: Path,
 ) -> None:
@@ -600,6 +631,53 @@ def test_transcribe_file_failure_mid_chunks_leaves_no_output(
     with pytest.raises(TranscriptionError):
         transcribe_file(mp3, client, TranscribeOptions())
     assert not (tmp_path / "long.vtt").exists()
+
+
+def test_transcribe_file_closes_decoder_when_transcription_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A failed request closes the active decoder without waiting for GC."""
+    mp3 = tmp_path / "long-failure.mp3"
+    assert (
+        write_mp3(
+            mp3,
+            [(MAX_CHUNK_SECONDS + 5.0, False)],
+            audio_format=(8_000, "mono"),
+        )
+        > MAX_CHUNK_SECONDS
+    )
+    real_open = av.open
+    closed: list[bool] = []
+
+    class TrackingContainer:
+        def __init__(self, container: av.container.InputContainer) -> None:
+            self.container = container
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.container.close()
+            closed.append(True)
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self.container, name)
+
+    def tracking_open(file: str) -> TrackingContainer:
+        return TrackingContainer(real_open(file))
+
+    monkeypatch.setattr(av, "open", tracking_open)
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with pytest.raises(TranscriptionError):
+            transcribe_file(mp3, FailingClient(), TranscribeOptions())
+        assert closed == [True]
+        assert not mp3.with_suffix(".vtt").exists()
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
 def test_transcribe_directory_continues_after_failure(
