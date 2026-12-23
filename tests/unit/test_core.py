@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 import structlog.testing
 
-from tests.mp3gen import write_mp3
+from tests.mp3gen import corrupt_mp3_packets, write_mp3
 from whisper_transcribe.audio import AudioConversionError
 from whisper_transcribe.client import TranscriptionError
 from whisper_transcribe.core import (
@@ -84,28 +84,13 @@ class FailingClient:
         raise TranscriptionError(msg)
 
 
-def _fake_decode(
-    path: Path,  # noqa: ARG001
-    *,
-    start: float = 0.0,
-    end: float | None = None,  # noqa: ARG001
-) -> bytes:
-    """Return a small WAV marker for the first bounded audio chunk."""
-    return b"\x00" * (46 if start == 0 else 44)
-
-
 @pytest.fixture()
 def _short_file(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Patch audio probing so every file needs a single chunk."""
+    """Provide one in-memory audio chunk to core orchestration tests."""
     monkeypatch.setattr(
-        "whisper_transcribe.core.probe_duration_seconds",
-        lambda _p: 1.0,
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: iter([(0.0, b"\x00" * 46)]),
     )
-    monkeypatch.setattr(
-        "whisper_transcribe.core.next_chunk_boundary",
-        lambda _p, target, **_kwargs: target,
-    )
-    monkeypatch.setattr("whisper_transcribe.core.decode_to_wav_bytes", _fake_decode)
 
 
 def test_find_mp3s_returns_sorted_list(tmp_path: Path) -> None:
@@ -207,16 +192,10 @@ def test_transcribe_file_merges_chunks_with_shifted_timestamps(
 ) -> None:
     """Chunk responses are merged with timestamps shifted by chunk start."""
     monkeypatch.setattr(
-        "whisper_transcribe.core.probe_duration_seconds",
-        lambda _p: 620.0,
-    )
-    monkeypatch.setattr(
-        "whisper_transcribe.core.next_chunk_boundary",
-        lambda _p, target, **_kwargs: target,
-    )
-    monkeypatch.setattr(
-        "whisper_transcribe.core.decode_to_wav_bytes",
-        lambda _p, *, start=0.0, **_kwargs: b"\x00" * (46 if start < 600 else 44),
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: iter(
+            [(0.0, b"\x00" * 46), (300.0, b"\x00" * 46)],
+        ),
     )
     mp3 = tmp_path / "long.mp3"
     mp3.touch()
@@ -237,16 +216,10 @@ def test_transcribe_file_failure_mid_chunks_leaves_no_output(
 ) -> None:
     """A chunk failure fails the file and writes no partial transcript."""
     monkeypatch.setattr(
-        "whisper_transcribe.core.probe_duration_seconds",
-        lambda _p: 620.0,
-    )
-    monkeypatch.setattr(
-        "whisper_transcribe.core.next_chunk_boundary",
-        lambda _p, target, **_kwargs: target,
-    )
-    monkeypatch.setattr(
-        "whisper_transcribe.core.decode_to_wav_bytes",
-        lambda _p, *, start=0.0, **_kwargs: b"\x00" * (46 if start < 600 else 44),
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: iter(
+            [(0.0, b"\x00" * 46), (300.0, b"\x00" * 46)],
+        ),
     )
     mp3 = tmp_path / "long.mp3"
     mp3.touch()
@@ -268,7 +241,7 @@ def test_transcribe_directory_continues_after_failure(
     assert all(r.status == "failed" for r in results)
 
 
-def test_transcribe_directory_logs_start_and_duration(
+def test_transcribe_directory_logs_batch_events(
     monkeypatch: pytest.MonkeyPatch,
     _short_file: None,
     tmp_path: Path,
@@ -373,78 +346,21 @@ def test_merge_transcripts_verbose_json_shifts_segments_and_word_times() -> None
     ]
 
 
-def test_transcribe_file_keeps_unknown_duration_in_bounded_chunks(
-    monkeypatch: pytest.MonkeyPatch,
+def test_transcribe_directory_fails_when_no_mp3_packet_decodes(
     tmp_path: Path,
 ) -> None:
-    """Unknown-duration recordings are decoded in bounded windows through EOF."""
-    calls: list[tuple[float, float | None]] = []
-    monkeypatch.setattr(
-        "whisper_transcribe.core.probe_duration_seconds",
-        lambda _p: None,
-    )
-    monkeypatch.setattr(
-        "whisper_transcribe.core.next_chunk_boundary",
-        lambda _p, target, **_kwargs: target,
-    )
+    """A damaged MP3 fails without posting audio or writing a transcript."""
+    mp3 = tmp_path / "undecodable.mp3"
+    write_mp3(mp3, [(5.0, False)])
+    assert corrupt_mp3_packets(mp3) > 0
+    client = FakeClient()
 
-    def decode(
-        _path: Path,
-        *,
-        start: float = 0.0,
-        end: float | None = None,
-    ) -> bytes:
-        calls.append((start, end))
-        return b"\x00" * (46 if start < 650 else 44)
+    results = transcribe_directory(tmp_path, client, TranscribeOptions())
 
-    monkeypatch.setattr("whisper_transcribe.core.decode_to_wav_bytes", decode)
-    mp3 = tmp_path / "unknown.mp3"
-    mp3.touch()
-    client = ChunkVTTClient()
-
-    result = transcribe_file(mp3, client, TranscribeOptions())
-
-    assert result.status == "written"
-    assert client.calls == 3
-    assert calls == [(0.0, 300.0), (300.0, 600.0), (600.0, 900.0), (900.0, 1200.0)]
-    assert all(end is not None and end - start <= 360.0 for start, end in calls)
-
-
-def test_transcribe_file_continues_past_an_underestimated_duration(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """An underestimated duration does not cut off the final audio span."""
-    calls: list[tuple[float, float | None]] = []
-    monkeypatch.setattr(
-        "whisper_transcribe.core.probe_duration_seconds",
-        lambda _p: 620.0,
-    )
-    monkeypatch.setattr(
-        "whisper_transcribe.core.next_chunk_boundary",
-        lambda _p, target, **_kwargs: target,
-    )
-
-    def decode(
-        _path: Path,
-        *,
-        start: float = 0.0,
-        end: float | None = None,
-    ) -> bytes:
-        calls.append((start, end))
-        return b"\x00" * (46 if start < 740 else 44)
-
-    monkeypatch.setattr("whisper_transcribe.core.decode_to_wav_bytes", decode)
-    mp3 = tmp_path / "underestimated.mp3"
-    mp3.touch()
-    client = ChunkVTTClient()
-
-    result = transcribe_file(mp3, client, TranscribeOptions())
-
-    assert result.status == "written"
-    assert client.calls == 3
-    assert calls == [(0.0, 300.0), (300.0, 660.0), (660.0, 1020.0), (1020.0, 1380.0)]
-    assert all(end is not None and end - start <= 360.0 for start, end in calls)
+    assert results[0].status == "failed"
+    assert "no decodable audio" in results[0].detail
+    assert client.calls == 0
+    assert not mp3.with_suffix(".vtt").exists()
 
 
 def test_transcribe_directory_records_malformed_json_response(
@@ -453,16 +369,10 @@ def test_transcribe_directory_records_malformed_json_response(
 ) -> None:
     """A malformed chunk response marks its file failed and keeps the batch running."""
     monkeypatch.setattr(
-        "whisper_transcribe.core.probe_duration_seconds",
-        lambda _p: 620.0,
-    )
-    monkeypatch.setattr(
-        "whisper_transcribe.core.next_chunk_boundary",
-        lambda _p, target, **_kwargs: target,
-    )
-    monkeypatch.setattr(
-        "whisper_transcribe.core.decode_to_wav_bytes",
-        lambda _p, *, start=0.0, **_kwargs: b"\x00" * (46 if start < 600 else 44),
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: iter(
+            [(0.0, b"\x00" * 46), (300.0, b"\x00" * 46)],
+        ),
     )
 
     class MalformedJSONClient:
@@ -498,16 +408,12 @@ def test_transcribe_directory_records_conversion_failure(
     tmp_path: Path,
 ) -> None:
     """An audio conversion failure is recorded as a failed result."""
-    monkeypatch.setattr(
-        "whisper_transcribe.core.probe_duration_seconds",
-        lambda _p: 1.0,
-    )
 
-    def _boom(path: Path, *, start: float = 0.0, end: float | None = None) -> bytes:  # noqa: ARG001
+    def _boom(_path: Path) -> object:
         msg = "cannot decode"
         raise AudioConversionError(msg)
 
-    monkeypatch.setattr("whisper_transcribe.core.decode_to_wav_bytes", _boom)
+    monkeypatch.setattr("whisper_transcribe.core.iter_wav_chunks", _boom)
     (tmp_path / "a.mp3").touch()
     results = transcribe_directory(tmp_path, FakeClient(), TranscribeOptions())
     assert results[0].status == "failed"

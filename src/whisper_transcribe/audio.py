@@ -1,20 +1,16 @@
-"""Decode and chunk audio files in memory for the whisper.cpp server.
-
-PyAV (FFmpeg library bindings) decodes in process — no ffmpeg binary is
-executed and no temporary file is written. Long recordings are split into
-time chunks with boundaries snapped to nearby silence, so words are not
-cut and only one chunk of PCM is ever held in memory.
-"""
+"""Decode MP3 audio once and yield bounded, silence-aligned WAV chunks."""
 
 from __future__ import annotations
 
 import array
 import struct
+from fractions import Fraction
 from typing import TYPE_CHECKING
 
 import av
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     from av.audio.stream import AudioStream
@@ -22,11 +18,11 @@ if TYPE_CHECKING:
 # whisper.cpp models operate on 16 kHz mono PCM audio.
 WHISPER_SAMPLE_RATE = 16_000
 
-# Chunking defaults: target chunk length, how far a boundary may move to
-# reach silence, and the minimum spacing between boundaries / from the end.
+# Chunking defaults: target chunk length and how far a boundary may move to
+# reach silence. The maximum buffer allows one full tolerance on each side.
 CHUNK_SECONDS = 300.0
 CHUNK_TOLERANCE = 30.0
-MIN_CHUNK_SPACING = 30.0
+MAX_CHUNK_SECONDS = CHUNK_SECONDS + 2 * CHUNK_TOLERANCE
 
 # Silence detection: peak absolute amplitude below threshold (16-bit PCM,
 # ~ -36 dBFS) sustained for at least SILENCE_MIN_SECONDS.
@@ -41,53 +37,82 @@ class AudioConversionError(RuntimeError):
     """Raised when an audio file cannot be decoded or chunked."""
 
 
-def probe_duration_seconds(source: Path) -> float | None:
-    """Return duration in seconds, or None when the file does not report one."""
-    try:
-        with av.open(str(source)) as container:
-            if not container.streams.audio:
-                msg = f"{source} contains no audio stream"
-                raise AudioConversionError(msg)
-            if container.duration is not None:
-                return container.duration / 1_000_000
-            stream = container.streams.audio[0]
-            if stream.duration is not None and stream.time_base is not None:
-                return float(stream.duration * stream.time_base)
-    except av.FFmpegError as exc:
-        msg = f"cannot open {source}: {exc}"
-        raise AudioConversionError(msg) from exc
-    return None
+class _ChunkBuffer:
+    """Hold bounded PCM and split it at nearby silence when it grows full."""
+
+    def __init__(self) -> None:
+        """Initialize a buffer at absolute sample zero."""
+        self.pcm = bytearray()
+        self.start_samples = 0
+        self.total_samples = 0
+        self.max_samples = int(MAX_CHUNK_SECONDS * WHISPER_SAMPLE_RATE)
+        self.max_bytes = self.max_samples * 2
+
+    @property
+    def has_samples(self) -> bool:
+        """Return whether any decoded or gap samples have been retained."""
+        return self.total_samples > 0
+
+    def append_pcm(self, pcm: bytes) -> Iterator[tuple[float, bytes]]:
+        """Append decoded PCM and yield full chunks as needed."""
+        if pcm:
+            self.pcm.extend(pcm)
+            self.total_samples += len(pcm) // 2
+            yield from self._emit_ready()
+
+    def append_silence(self, samples: int) -> Iterator[tuple[float, bytes]]:
+        """Append a long packet gap without creating an unbounded zero buffer."""
+        while samples > 0:
+            buffered_samples = len(self.pcm) // 2
+            room = self.max_samples - buffered_samples
+            count = min(samples, room + 1)
+            self.pcm.extend(bytes(count * 2))
+            self.total_samples += count
+            samples -= count
+            yield from self._emit_ready()
+
+    def finish(self) -> Iterator[tuple[float, bytes]]:
+        """Yield the final partial chunk at true decoder EOF."""
+        if self.pcm:
+            start = self.start_samples / WHISPER_SAMPLE_RATE
+            yield start, _wav_bytes(bytes(self.pcm))
+
+    def _emit_ready(self) -> Iterator[tuple[float, bytes]]:
+        while len(self.pcm) > self.max_bytes:
+            size = min(self._cut_samples(), len(self.pcm) // 2)
+            start = self.start_samples / WHISPER_SAMPLE_RATE
+            chunk = bytes(self.pcm[: size * 2])
+            del self.pcm[: size * 2]
+            self.start_samples += size
+            yield start, _wav_bytes(chunk)
+
+    def _cut_samples(self) -> int:
+        """Choose a nearby silent sample, or the target grid sample."""
+        search_start = int(
+            (CHUNK_SECONDS - CHUNK_TOLERANCE) * WHISPER_SAMPLE_RATE,
+        )
+        search_end = min(
+            int((CHUNK_SECONDS + CHUNK_TOLERANCE) * WHISPER_SAMPLE_RATE),
+            len(self.pcm) // 2,
+        )
+        window = bytes(self.pcm[search_start * 2 : search_end * 2])
+        candidates = _silence_midpoints(
+            window,
+            CHUNK_SECONDS - CHUNK_TOLERANCE,
+        )
+        if not candidates:
+            return int(CHUNK_SECONDS * WHISPER_SAMPLE_RATE)
+        boundary = min(candidates, key=lambda point: abs(point - CHUNK_SECONDS))
+        return round(boundary * WHISPER_SAMPLE_RATE)
 
 
-def decode_to_wav_bytes(
-    source: Path,
-    *,
-    start: float = 0.0,
-    end: float | None = None,
-) -> bytes:
-    """Decode ``[start, end)`` seconds of ``source`` into in-memory WAV bytes.
+def iter_wav_chunks(source: Path) -> Iterator[tuple[float, bytes]]:
+    """Decode ``source`` once and yield absolute-start, in-memory WAV chunks.
 
-    The audio is resampled to 16 kHz mono PCM; ``end=None`` decodes to the
-    end of the file. Raises AudioConversionError on undecodable input.
+    Decoded PCM stays in a bounded buffer while the MP3 demuxer and decoder
+    advance sequentially. Undecodable packets are represented by silence of
+    their packet duration, preserving timestamps for later audio.
     """
-    return _wav_bytes(_decode_pcm(source, start, end))
-
-
-def next_chunk_boundary(
-    source: Path,
-    target: float,
-    *,
-    previous: float = 0.0,
-    tolerance: float = CHUNK_TOLERANCE,
-    min_spacing: float = MIN_CHUNK_SPACING,
-) -> float:
-    """Return a silence-aligned boundary near ``target`` after ``previous``."""
-    point = _snap_to_silence(source, target, tolerance)
-    return max(point, previous + min_spacing)
-
-
-def _decode_pcm(source: Path, start: float, end: float | None) -> bytes:
-    """Decode ``[start, end)`` into raw 16 kHz mono s16le PCM bytes."""
     try:
         with av.open(str(source)) as container:
             if not container.streams.audio:
@@ -97,41 +122,140 @@ def _decode_pcm(source: Path, start: float, end: float | None) -> bytes:
             if stream.time_base is None:
                 msg = f"{source} reports no timebase"
                 raise AudioConversionError(msg)
-            container.seek(max(0, int(start / stream.time_base)), stream=stream)
-            resampler = av.AudioResampler(
-                format="s16",
-                layout="mono",
-                rate=WHISPER_SAMPLE_RATE,
+
+            yield from _iter_stream_chunks(
+                source,
+                container.demux(stream),
+                stream,
             )
-            chunks: list[bytes] = []
-            reached_end = False
-            for packet in container.demux(stream):
-                frames = _decode_packet(packet)
-                for frame in frames:
-                    if frame.pts is None:
-                        continue
-                    frame_time = float(frame.pts * stream.time_base)
-                    if frame_time < start:
-                        continue
-                    if end is not None and frame_time >= end:
-                        reached_end = True
-                        break
-                    chunks.extend(_resampled_bytes(resampler, frame))
-                if reached_end:
-                    break
-            chunks.extend(_resampled_bytes(resampler, None))
+
     except av.FFmpegError as exc:
         msg = f"failed to decode {source}: {exc}"
         raise AudioConversionError(msg) from exc
-    return b"".join(chunks)
 
 
-def _decode_packet(packet: av.Packet[AudioStream]) -> list[av.AudioFrame]:
-    """Return decoded packet frames, skipping a packet with invalid data."""
+def _iter_stream_chunks(
+    source: Path,
+    packets: Iterator[av.Packet[AudioStream]],
+    stream: AudioStream,
+) -> Iterator[tuple[float, bytes]]:
+    """Resample decoded packet groups and emit their bounded WAV chunks."""
+    chunk_buffer = _ChunkBuffer()
+    resampler: av.AudioResampler | None = None
+    saw_decoded_frame = False
+    for frames, gap_samples in _iter_packet_results(packets, stream, source):
+        if frames:
+            saw_decoded_frame = True
+        if gap_samples and saw_decoded_frame:
+            yield from _append_gap(
+                chunk_buffer,
+                resampler,
+                round(gap_samples),
+            )
+            resampler = None
+        if not frames:
+            continue
+        if resampler is None:
+            resampler = _new_resampler()
+        yield from _append_frames(frames, resampler, chunk_buffer)
+
+    if not saw_decoded_frame:
+        msg = f"{source} contains no decodable audio"
+        raise AudioConversionError(msg)
+    if resampler is not None:
+        yield from _flush_resampler(resampler, chunk_buffer)
+    if not chunk_buffer.has_samples:
+        msg = f"{source} contains no decodable audio"
+        raise AudioConversionError(msg)
+    yield from chunk_buffer.finish()
+
+
+def _iter_packet_results(
+    packets: Iterator[av.Packet[AudioStream]],
+    stream: AudioStream,
+    source: Path,
+) -> Iterator[tuple[list[av.AudioFrame], Fraction]]:
+    """Attach missing packet duration to the next valid decoded frames."""
+    pending_gap_samples = Fraction(0)
+    for packet in packets:
+        frames, gap_samples = _decode_packet(packet, stream, source)
+        if gap_samples:
+            pending_gap_samples += gap_samples
+        elif frames:
+            yield frames, pending_gap_samples
+            pending_gap_samples = Fraction(0)
+    if pending_gap_samples:
+        yield [], pending_gap_samples
+
+
+def _decode_packet(
+    packet: av.Packet[AudioStream],
+    stream: AudioStream,
+    source: Path,
+) -> tuple[list[av.AudioFrame], Fraction]:
+    """Decode one packet, returning its missing duration after invalid data."""
     try:
-        return packet.decode()
-    except av.error.InvalidDataError:
-        return []
+        return packet.decode(), Fraction(0)
+    except av.error.InvalidDataError as exc:
+        if not packet.size:
+            return [], Fraction(0)
+        if packet.duration and packet.duration > 0:
+            time_base = packet.time_base or stream.time_base
+            if time_base is None:
+                msg = f"{source} reports no packet timebase"
+                raise AudioConversionError(msg) from exc
+            gap_samples = (
+                Fraction(packet.duration)
+                * Fraction(str(time_base))
+                * WHISPER_SAMPLE_RATE
+            )
+            return [], gap_samples
+        frame_size = stream.codec_context.frame_size
+        sample_rate = stream.codec_context.sample_rate
+        if frame_size <= 0 or sample_rate <= 0:
+            msg = f"cannot preserve the duration of an undecodable packet in {source}"
+            raise AudioConversionError(msg) from exc
+        return [], Fraction(frame_size * WHISPER_SAMPLE_RATE, sample_rate)
+
+
+def _append_gap(
+    chunk_buffer: _ChunkBuffer,
+    resampler: av.AudioResampler | None,
+    samples: int,
+) -> Iterator[tuple[float, bytes]]:
+    """Flush delayed PCM before appending the missing packet duration."""
+    if resampler is not None:
+        yield from _flush_resampler(resampler, chunk_buffer)
+    yield from chunk_buffer.append_silence(samples)
+
+
+def _append_frames(
+    frames: list[av.AudioFrame],
+    resampler: av.AudioResampler,
+    chunk_buffer: _ChunkBuffer,
+) -> Iterator[tuple[float, bytes]]:
+    """Resample decoded frames into the bounded PCM chunk buffer."""
+    for frame in frames:
+        for pcm in _resampled_bytes(resampler, frame):
+            yield from chunk_buffer.append_pcm(pcm)
+
+
+def _flush_resampler(
+    resampler: av.AudioResampler,
+    chunk_buffer: _ChunkBuffer,
+) -> Iterator[tuple[float, bytes]]:
+    """Append all output delayed inside the resampler."""
+    for pcm in _resampled_bytes(resampler, None):
+        yield from chunk_buffer.append_pcm(pcm)
+
+
+def _new_resampler() -> av.AudioResampler:
+    """Return the output resampler used for every continuous audio region."""
+    return av.AudioResampler(
+        format="s16",
+        layout="mono",
+        rate=WHISPER_SAMPLE_RATE,
+    )
 
 
 def _resampled_bytes(
@@ -147,23 +271,12 @@ def _resampled_bytes(
     return [bytes(rf.planes[0])[: rf.samples * 2] for rf in frames]
 
 
-def _snap_to_silence(source: Path, target: float, tolerance: float) -> float:
-    """Return the silence midpoint nearest ``target`` within tolerance."""
-    # With no silent window nearby, the grid point itself is used.
-    window_start = max(0.0, target - tolerance)
-    pcm = _decode_pcm(source, window_start, target + tolerance)
-    candidates = _silence_midpoints(pcm, window_start)
-    if not candidates:
-        return target
-    return min(candidates, key=lambda t: abs(t - target))
-
-
 def _silence_midpoints(pcm: bytes, window_start: float) -> list[float]:
     """Return absolute times of silent windows of SILENCE_MIN_SECONDS.
 
     A window is silent when its peak absolute sample stays below
     SILENCE_THRESHOLD. Samples are little-endian s16; all supported
-    platforms are little-endian, so ``array("h")` reads them natively.
+    platforms are little-endian, so ``array("h")`` reads them natively.
     """
     samples = array.array("h", pcm)
     size = int(WHISPER_SAMPLE_RATE * SILENCE_MIN_SECONDS)

@@ -11,13 +11,8 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 import structlog
 
 from whisper_transcribe.audio import (
-    CHUNK_SECONDS,
-    CHUNK_TOLERANCE,
-    WAV_HEADER_SIZE,
     AudioConversionError,
-    decode_to_wav_bytes,
-    next_chunk_boundary,
-    probe_duration_seconds,
+    iter_wav_chunks,
 )
 from whisper_transcribe.client import TranscriptionError
 
@@ -109,27 +104,10 @@ def transcribe_file(
     output = transcript_path(mp3_path, options.response_format)
     if output.exists() and not options.overwrite:
         return FileResult(mp3_path, output, "skipped", "output already exists")
-    duration = probe_duration_seconds(mp3_path)
-    log.info("chunking", file=str(mp3_path), duration=duration)
+    log.info("chunking", file=str(mp3_path))
     parts: list[str] = []
     starts: list[float] = []
-    start = 0.0
-    max_chunk_seconds = CHUNK_SECONDS + 2 * CHUNK_TOLERANCE
-    while True:
-        remaining = None if duration is None else duration - start
-        if remaining is not None and remaining <= max_chunk_seconds:
-            # Give a possibly short final span a bounded window that reaches
-            # beyond the estimate. The estimate chooses the window, not EOF.
-            end = start + max_chunk_seconds
-        else:
-            end = next_chunk_boundary(
-                mp3_path,
-                start + CHUNK_SECONDS,
-                previous=start,
-            )
-        wav_bytes = decode_to_wav_bytes(mp3_path, start=start, end=end)
-        if len(wav_bytes) <= WAV_HEADER_SIZE and parts:
-            break
+    for start, wav_bytes in iter_wav_chunks(mp3_path):
         parts.append(
             client.transcribe(
                 wav_bytes,
@@ -138,9 +116,9 @@ def transcribe_file(
             ),
         )
         starts.append(start)
-        if len(wav_bytes) <= WAV_HEADER_SIZE:
-            break
-        start = end
+    if not parts:
+        msg = f"{mp3_path} contains no decodable audio"
+        raise AudioConversionError(msg)
     transcript = merge_transcripts(
         parts,
         starts,
