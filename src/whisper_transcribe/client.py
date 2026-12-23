@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Self
 
 import httpx
@@ -59,6 +60,23 @@ class WhisperClient:
             body = response.text.strip()
             msg = f"whisper server returned {response.status_code}: {body}"
             raise TranscriptionError(msg)
+        content_type = response.headers.get("content-type", "")
+        if content_type.split(";", maxsplit=1)[0].strip().lower() == "application/json":
+            if response_format in ("srt", "vtt", "text"):
+                msg = "unexpected application/json response for textual output"
+                raise TranscriptionError(msg)
+            error_payload: object
+            try:
+                error_payload = json.loads(response.text)
+            except (ValueError, RecursionError):
+                error_payload = None
+            if (
+                isinstance(error_payload, dict)
+                and error_payload.get("error") is not None
+                and not error_payload.get("text")
+            ):
+                msg = f"whisper server returned an error: {error_payload['error']}"
+                raise TranscriptionError(msg)
         return response.text
 
     def close(self) -> None:

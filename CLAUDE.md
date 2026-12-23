@@ -4,19 +4,25 @@ Batch-transcribes .mp3/.MP3 files via the local whisper.cpp server.
 
 ## Architecture
 
-- `audio.py` — streaming pipeline: ffmpeg → stdout → bytes (no temp file)
+- `audio.py` — one sequential in-process PyAV decode; bounded silence-aligned chunks
 - `client.py` — thin httpx wrapper for the `/inference` endpoint
-- `core.py` — orchestration: find, skip, transcribe, write
+- `core.py` — orchestration: find, chunk, transcribe, merge timestamps, write
 - `__main__.py` — argparse CLI + rich summary table
 - `logging_config.py` — stderr logging and rotating JSONL execution log
 
-## Key invariant
+## Key invariants
 
 **No temporary wav file is ever written to disk.**
 
-ffmpeg streams PCM audio to stdout; the bytes are patched in memory
-(`_finalize_wav`) and posted directly to the whisper server. Only the
-transcript output file (`.vtt`, `.srt`, etc.) is ever written.
+**Memory stays bounded regardless of recording length.** PyAV decodes the
+MP3 once in order. A bounded PCM buffer yields chunks at nearby silence, or
+at the five-minute grid when no silence is available. The final buffer is
+yielded only at decoder EOF. Undecodable packets add silence for their
+duration so later audio keeps its absolute timestamp; a file with no
+decodable packet fails. Gap-only chunks are skipped while their time remains
+in the file timeline, including the total duration reported by JSON output.
+WAV headers and payloads exist only in memory, and only the transcript output
+file (`.vtt`, `.srt`, etc.) is written.
 
 ## Execution logs
 

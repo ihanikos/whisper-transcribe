@@ -1,20 +1,35 @@
-"""Batch transcription orchestration: find mp3s, convert, transcribe, write."""
+"""Batch transcription orchestration: find mp3s, chunk, transcribe, merge, write."""
 
 from __future__ import annotations
 
+import json
+import math
+import re
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import structlog
 
-from whisper_transcribe.audio import AudioConversionError, decode_to_wav_bytes
+from whisper_transcribe.audio import (
+    AudioConversionError,
+    iter_wav_chunks,
+)
 from whisper_transcribe.client import TranscriptionError
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 log = structlog.get_logger()
+
+# Cue timestamps in vtt/srt: optional hours, minutes, seconds, ms.
+_CLOCK_RE = re.compile(r"(?:(\d+):)?(\d+):(\d{2})([.,])(\d{3})")
+_SRT_TIMESTAMP = r"(?:\d+:)?\d{2}:\d{2},\d{3}"
+_VTT_TIMESTAMP = r"(?:\d+:)?\d{2}:\d{2}\.\d{3}"
+_SRT_TIMING_LINE_RE = re.compile(rf"{_SRT_TIMESTAMP} --> {_SRT_TIMESTAMP}")
+_VTT_TIMING_LINE_RE = re.compile(
+    rf"{_VTT_TIMESTAMP} --> {_VTT_TIMESTAMP}(?:[ \t]+[A-Za-z]+:[^\s]+)*",
+)
 
 
 class Transcriber(Protocol):
@@ -85,21 +100,310 @@ def transcribe_file(
 ) -> FileResult:
     """Transcribe a single mp3 and write the transcript next to it.
 
-    The decoded WAV is held in memory and never written to disk; only the
-    transcript output file is created. Existing transcripts are left untouched
-    unless ``options.overwrite`` is set.
+    Long recordings are split into silence-aligned time chunks; each chunk
+    is decoded to WAV in memory (never on disk) and posted separately, so
+    memory stays bounded regardless of recording length. Chunk responses
+    are merged with timestamps shifted to file-absolute positions. Existing
+    transcripts are left untouched unless ``options.overwrite`` is set.
     """
     output = transcript_path(mp3_path, options.response_format)
     if output.exists() and not options.overwrite:
         return FileResult(mp3_path, output, "skipped", "output already exists")
-    wav_bytes = decode_to_wav_bytes(mp3_path)
-    transcript = client.transcribe(
-        wav_bytes,
-        response_format=options.response_format,
-        temperature=options.temperature,
+    log.info("chunking", file=str(mp3_path))
+    parts: list[str] = []
+    starts: list[float] = []
+    chunks = iter_wav_chunks(mp3_path)
+    for start, wav_bytes in chunks:
+        parts.append(
+            client.transcribe(
+                wav_bytes,
+                response_format=options.response_format,
+                temperature=options.temperature,
+            ),
+        )
+        starts.append(start)
+    if not parts:
+        msg = f"{mp3_path} contains no decodable audio"
+        raise AudioConversionError(msg)
+    transcript = merge_transcripts(
+        parts,
+        starts,
+        options.response_format,
+        duration_seconds=chunks.duration_seconds,
     )
-    output.write_text(transcript, encoding="utf-8")
+    try:
+        transcript_bytes = transcript.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        msg = f"{mp3_path} transcript cannot be encoded as UTF-8"
+        raise TranscriptionError(msg) from exc
+    output.write_bytes(transcript_bytes)
     return FileResult(mp3_path, output, "written")
+
+
+def merge_transcripts(
+    parts: list[str],
+    starts: list[float],
+    response_format: str,
+    *,
+    duration_seconds: float | None = None,
+) -> str:
+    """Merge per-chunk server responses into one transcript.
+
+    Timestamps in each part are shifted forward by the chunk's start offset
+    so they point at file-absolute positions. A response starting at zero is
+    returned verbatim when its format and duration need no adjustment.
+    """
+    if len(parts) == 1 and starts[0] == 0 and parts[0].strip():
+        if response_format in ("json", "verbose_json"):
+            response = _parse_json_response(parts[0])
+            response_duration = response.get("duration")
+            if response["text"] is not None and (
+                duration_seconds is None
+                or not isinstance(response_duration, (int, float))
+                or math.isclose(
+                    response_duration,
+                    duration_seconds,
+                    rel_tol=0.0,
+                    abs_tol=0.001,
+                )
+            ):
+                return parts[0]
+        else:
+            return parts[0]
+    if response_format in ("vtt", "srt"):
+        return _merge_cues(parts, starts, vtt=response_format == "vtt")
+    if response_format == "text":
+        text_parts = [part.strip() for part in parts if part.strip()]
+        return "\n".join(text_parts) + ("\n" if text_parts else "")
+    return _merge_json(parts, starts, duration_seconds=duration_seconds)
+
+
+def _merge_cues(parts: list[str], starts: list[float], *, vtt: bool) -> str:
+    """Shift, strip headers from, and join vtt/srt cue blocks."""
+    blocks: list[str] = []
+    for part, start in zip(parts, starts, strict=True):
+        lines = part.splitlines()
+        if vtt:
+            lines = _drop_vtt_header(lines)
+        lines = [
+            _shift_clock_line(line, start) if _is_timing_line(line, vtt=vtt) else line
+            for line in lines
+        ]
+        block = "\n".join(lines).strip()
+        if block:
+            blocks.append(block)
+    if not vtt:
+        blocks = _renumber_srt(blocks)
+    if not blocks:
+        return "WEBVTT\n\n" if vtt else ""
+    body = "\n\n".join(blocks) + "\n"
+    return f"WEBVTT\n\n{body}" if vtt else body
+
+
+def _drop_vtt_header(lines: list[str]) -> list[str]:
+    """Drop the WEBVTT header line and everything up to the first blank line."""
+    if lines and lines[0].startswith("WEBVTT"):
+        for index, line in enumerate(lines[1:], 1):
+            if not line.strip():
+                return lines[index + 1 :]
+        if any(line.strip() for line in lines[1:]):
+            msg = "VTT response has content without a header separator"
+            raise TranscriptionError(msg)
+        return []
+    return lines
+
+
+def _is_timing_line(line: str, *, vtt: bool) -> bool:
+    """Return whether the whole line matches an SRT or WebVTT cue time."""
+    timing_line_re = _VTT_TIMING_LINE_RE if vtt else _SRT_TIMING_LINE_RE
+    return timing_line_re.fullmatch(line) is not None
+
+
+def _renumber_srt(blocks: list[str]) -> list[str]:
+    """Re-sequence srt cue indices so they stay unique after merging."""
+    renumbered = []
+    number = 1
+    for block in blocks:
+        cues = []
+        for cue in re.split(r"\n\s*\n", block.strip()):
+            lines = cue.splitlines()
+            if lines and lines[0].isdigit():
+                lines[0] = str(number)
+                number += 1
+            cues.append("\n".join(lines))
+        renumbered.append("\n\n".join(cues))
+    return renumbered
+
+
+def _shift_clock_line(line: str, offset: float) -> str:
+    """Shift every clock timestamp on a cue timing line by ``offset`` seconds."""
+
+    def replace(match: re.Match[str]) -> str:
+        seconds = _clock_to_seconds(
+            f"{match.group(1) or 0}:{match.group(2)}:{match.group(3)}.{match.group(5)}",
+        )
+        return _seconds_to_clock(seconds + offset).replace(".", match.group(4))
+
+    return _CLOCK_RE.sub(replace, line)
+
+
+def _clock_to_seconds(clock: str) -> float:
+    """Convert ``HH:MM:SS.mmm`` to seconds."""
+    parts = re.split(r"[:.,]", clock)
+    hours, minutes, seconds, millis = (int(part) for part in parts)
+    return hours * 3600 + minutes * 60 + seconds + millis / 1000
+
+
+def _seconds_to_clock(total: float) -> str:
+    """Convert seconds to ``HH:MM:SS.mmm``."""
+    whole, millis = divmod(round(total * 1000), 1000)
+    hours, rem = divmod(whole, 3600)
+    minutes, seconds = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
+
+
+def _merge_json(
+    parts: list[str],
+    starts: list[float],
+    *,
+    duration_seconds: float | None = None,
+) -> str:
+    """Merge json / verbose_json chunk responses into one object.
+
+    Shifts segment and word times, combines text, uses the latest absolute
+    chunk end unless the decoder's full duration is available, and resequences
+    segment IDs.
+    """
+    responses = [_parse_json_response(part) for part in parts]
+    merged = dict(responses[0])
+    segments: list[Any] = []
+    texts: list[str] = []
+    chunk_ends: list[float] = []
+    for data, start in zip(responses, starts, strict=True):
+        texts.append(data["text"] or "")
+        if isinstance(data.get("duration"), (int, float)):
+            chunk_ends.append(start + float(data["duration"]))
+        for segment in data.get("segments") or []:
+            shifted = _shift_segment(segment, start)
+            if "id" in shifted:
+                shifted["id"] = len(segments)
+            segments.append(shifted)
+    merged["text"] = " ".join(text.strip() for text in texts if text.strip())
+    if segments:
+        merged["segments"] = segments
+    if chunk_ends:
+        merged["duration"] = (
+            duration_seconds if duration_seconds is not None else max(chunk_ends)
+        )
+    return json.dumps(merged, ensure_ascii=False, indent=2)
+
+
+def _parse_json_response(part: str) -> dict[str, Any]:
+    """Parse and validate a whisper.cpp JSON response."""
+    try:
+        data = json.loads(part)
+    except (ValueError, RecursionError) as exc:
+        msg = "whisper server returned malformed JSON"
+        raise TranscriptionError(msg) from exc
+    if not isinstance(data, dict):
+        msg = "whisper server returned a JSON value instead of an object"
+        raise TranscriptionError(msg)
+    _validate_json_response(data)
+    return data
+
+
+def _validate_json_response(data: dict[str, Any]) -> None:
+    """Validate the response fields used by JSON transcript merging."""
+    if "text" not in data:
+        msg = "whisper server JSON response has no text field"
+        raise TranscriptionError(msg)
+    if data["text"] is not None and not isinstance(data["text"], str):
+        msg = "whisper server JSON response text is not a string"
+        raise TranscriptionError(msg)
+    if "duration" in data:
+        _validate_json_number(data["duration"], "duration")
+    segments = data.get("segments")
+    if segments is not None:
+        if not isinstance(segments, list):
+            msg = "whisper server JSON response segments are not a list"
+            raise TranscriptionError(msg)
+        for index, segment in enumerate(segments):
+            _validate_json_segment(segment, index)
+
+
+def _validate_json_segment(segment: object, index: int) -> None:
+    """Validate one segment and its optional word timing objects."""
+    if not isinstance(segment, dict):
+        msg = f"whisper server JSON segment {index} is not an object"
+        raise TranscriptionError(msg)
+    for field in ("start", "end"):
+        if field in segment:
+            _validate_json_number(segment[field], f"segments[{index}].{field}")
+    words = segment.get("words")
+    if words is None:
+        return
+    if not isinstance(words, list):
+        msg = f"whisper server JSON segment {index} words are not a list"
+        raise TranscriptionError(msg)
+    for word_index, word in enumerate(words):
+        _validate_json_word(word, index, word_index)
+
+
+def _validate_json_word(word: object, segment_index: int, word_index: int) -> None:
+    """Validate one word object and its optional timing values."""
+    if not isinstance(word, dict):
+        msg = (
+            f"whisper server JSON word {word_index} in segment "
+            f"{segment_index} is not an object"
+        )
+        raise TranscriptionError(msg)
+    for field in ("start", "end", "t_dtw"):
+        if field in word:
+            location = f"segments[{segment_index}].words[{word_index}].{field}"
+            _validate_json_number(word[field], location)
+
+
+def _validate_json_number(value: object, field: str) -> None:
+    """Reject invalid JSON numeric fields with a transcription error."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        msg = f"whisper server JSON field {field} is not numeric"
+        raise TranscriptionError(msg)
+    try:
+        is_finite = math.isfinite(float(value))
+    except OverflowError:
+        is_finite = False
+    if not is_finite:
+        msg = f"whisper server JSON field {field} is not finite"
+        raise TranscriptionError(msg)
+
+
+def _shift_segment(segment: dict[str, Any], start: float) -> dict[str, Any]:
+    """Copy a validated json segment and its word times, shifted by ``start``."""
+    shifted = dict(segment)
+    for key in ("start", "end"):
+        if key in shifted:
+            shifted[key] = float(shifted[key]) + start
+    words = shifted.get("words")
+    if isinstance(words, list):
+        shifted_words = []
+        for word in words:
+            if not isinstance(word, dict):
+                shifted_words.append(word)
+                continue
+            shifted_word = {
+                **word,
+                **{
+                    key: float(word[key]) + start
+                    for key in ("start", "end")
+                    if key in word
+                },
+            }
+            t_dtw = word.get("t_dtw")
+            if isinstance(t_dtw, (int, float)) and t_dtw >= 0:
+                shifted_word["t_dtw"] = round(t_dtw + start * 100)
+            shifted_words.append(shifted_word)
+        shifted["words"] = shifted_words
+    return shifted
 
 
 def transcribe_directory(
