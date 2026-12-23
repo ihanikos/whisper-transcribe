@@ -53,8 +53,7 @@ ignore = [
     "D203",  # conflicts with D211
     "D213",  # conflicts with D212
     "COM812",  # conflicts with ruff format (trailing commas are formatter's job)
-    # CPY001: license header policy is undecided — LICENSE (GPL-3) conflicts
-    # with pyproject `license = "Proprietary"`. Decide one, then add headers.
+    # CPY001: this Proprietary project does not require per-file copyright headers.
     "CPY001",
 ]
 
