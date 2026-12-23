@@ -24,8 +24,6 @@ log = structlog.get_logger()
 
 # Cue timestamps in vtt/srt: optional hours, minutes, seconds, ms.
 _CLOCK_RE = re.compile(r"(?:(\d+):)?(\d+):(\d{2})([.,])(\d{3})")
-# Length of "HH:MM:SS.mmm" after splitting; "MM:SS.mmm" has one part less.
-_CLOCK_WITH_HOURS_PARTS = 4
 _SRT_TIMESTAMP = r"(?:\d+:)?\d{2}:\d{2},\d{3}"
 _VTT_TIMESTAMP = r"(?:\d+:)?\d{2}:\d{2}\.\d{3}"
 _SRT_TIMING_LINE_RE = re.compile(rf"{_SRT_TIMESTAMP} --> {_SRT_TIMESTAMP}")
@@ -208,6 +206,9 @@ def _drop_vtt_header(lines: list[str]) -> list[str]:
         for index, line in enumerate(lines[1:], 1):
             if not line.strip():
                 return lines[index + 1 :]
+        if any(line.strip() for line in lines[1:]):
+            msg = "VTT response has content without a header separator"
+            raise TranscriptionError(msg)
         return []
     return lines
 
@@ -247,10 +248,9 @@ def _shift_clock_line(line: str, offset: float) -> str:
 
 
 def _clock_to_seconds(clock: str) -> float:
-    """Convert ``[HH:]MM:SS.mmm`` to seconds."""
+    """Convert ``HH:MM:SS.mmm`` to seconds."""
     parts = re.split(r"[:.,]", clock)
-    hours = int(parts[0]) if len(parts) == _CLOCK_WITH_HOURS_PARTS else 0
-    minutes, seconds, millis = (int(part) for part in parts[-3:])
+    hours, minutes, seconds, millis = (int(part) for part in parts)
     return hours * 3600 + minutes * 60 + seconds + millis / 1000
 
 

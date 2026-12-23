@@ -301,6 +301,23 @@ def test_merge_cues_shifts_only_full_timing_lines() -> None:
     assert "Keep 00:00:12.000 --> 00:00:13.000 as text." in vtt
 
 
+def test_merge_cues_shifts_minute_second_timestamps() -> None:
+    """Cue times without an hour field shift using an implicit zero hour."""
+    srt = merge_transcripts(
+        ["1\n05:10,000 --> 05:11,000\nspoken\n"],
+        [300.0],
+        "srt",
+    )
+    vtt = merge_transcripts(
+        ["WEBVTT\n\n05:10.000 --> 05:11.000\nspoken\n"],
+        [300.0],
+        "vtt",
+    )
+
+    assert "00:10:10,000 --> 00:10:11,000" in srt
+    assert "00:10:10.000 --> 00:10:11.000" in vtt
+
+
 @pytest.mark.parametrize(
     ("response_format", "response"),
     [
@@ -453,6 +470,26 @@ def test_merge_cues_omits_empty_chunks_and_keeps_empty_vtt_header() -> None:
     assert vtt == "WEBVTT\n\n00:05:10.000 --> 00:05:11.000\nspoken\n"
     assert empty_vtt == "WEBVTT\n\n"
     assert empty_srt == ""
+
+
+def test_merge_vtt_rejects_content_without_header_separator() -> None:
+    """Non-header text after WEBVTT requires a blank separator line."""
+    with pytest.raises(TranscriptionError, match="header separator"):
+        merge_transcripts(
+            [
+                "WEBVTT\n00:00:10.000 --> 00:00:11.000\nspoken\n",
+                "WEBVTT\n\n00:00:10.000 --> 00:00:11.000\nsecond\n",
+            ],
+            [0.0, 300.0],
+            "vtt",
+        )
+
+
+def test_merge_vtt_accepts_header_only_chunk() -> None:
+    """A bare WEBVTT header contributes an empty chunk to the merge."""
+    merged = merge_transcripts(["WEBVTT"], [300.0], "vtt")
+
+    assert merged == "WEBVTT\n\n"
 
 
 @pytest.mark.parametrize(

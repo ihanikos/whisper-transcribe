@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 from typing import TYPE_CHECKING
 
 import httpx
@@ -9,6 +10,7 @@ import pytest
 
 from tests.mp3gen import write_mp3
 from whisper_transcribe.__main__ import EXIT_BAD_USAGE, EXIT_FAILURES, EXIT_OK, main
+from whisper_transcribe.audio import MAX_CHUNK_SECONDS
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -17,10 +19,12 @@ CANNED_VTT = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello world.\n"
 
 
 @pytest.fixture()
-def _mock_server(monkeypatch: pytest.MonkeyPatch) -> None:
+def _mock_server(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Stub the HTTP transport so CLI tests do not need a live whisper server."""
+    requests: list[str] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.method)
         return httpx.Response(200, text=CANNED_VTT)
 
     # capture the real class before patching to avoid infinite recursion
@@ -29,17 +33,46 @@ def _mock_server(monkeypatch: pytest.MonkeyPatch) -> None:
         "whisper_transcribe.client.httpx.Client",
         lambda **_kw: real_client(transport=httpx.MockTransport(handler)),
     )
+    return requests
 
 
 def test_cli_transcribes_mp3_and_exits_zero(
     tmp_path: Path,
-    _mock_server: None,
+    _mock_server: list[str],
 ) -> None:
     """CLI writes a VTT file and exits 0 when transcription succeeds."""
     write_mp3(tmp_path / "audio.mp3", [(1.0, False)])
     code = main([str(tmp_path)])
     assert code == EXIT_OK
     assert (tmp_path / "audio.vtt").read_text() == CANNED_VTT
+
+
+def test_cli_transcribes_chunked_mp3_without_temporary_wav_files(
+    tmp_path: Path,
+    _mock_server: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real decoder writes only a transcript, including for chunked audio."""
+    recording_dir = tmp_path / "recordings"
+    recording_dir.mkdir()
+    system_temp = tmp_path / "system-temp"
+    system_temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(system_temp))
+
+    mp3 = recording_dir / "long.mp3"
+    duration = write_mp3(
+        mp3,
+        [(MAX_CHUNK_SECONDS + 12.0, False)],
+        bit_rate=32_000,
+    )
+    assert duration > MAX_CHUNK_SECONDS
+
+    code = main([str(recording_dir)])
+
+    assert code == EXIT_OK
+    assert len(_mock_server) > 1
+    assert {path.name for path in recording_dir.iterdir()} == {"long.mp3", "long.vtt"}
+    assert list(system_temp.iterdir()) == []
 
 
 def test_cli_exits_bad_usage_for_nonexistent_directory() -> None:
@@ -54,7 +87,10 @@ def test_cli_reports_no_mp3s_and_exits_zero(tmp_path: Path) -> None:
     assert code == EXIT_OK
 
 
-def test_cli_exits_one_when_a_file_fails(tmp_path: Path, _mock_server: None) -> None:
+def test_cli_exits_one_when_a_file_fails(
+    tmp_path: Path,
+    _mock_server: list[str],
+) -> None:
     """CLI exits EXIT_FAILURES when an mp3 cannot be decoded."""
     (tmp_path / "audio.mp3").write_bytes(b"not an mp3")
     code = main([str(tmp_path)])
@@ -63,7 +99,7 @@ def test_cli_exits_one_when_a_file_fails(tmp_path: Path, _mock_server: None) -> 
 
 def test_cli_skips_existing_transcripts_by_default(
     tmp_path: Path,
-    _mock_server: None,
+    _mock_server: list[str],
 ) -> None:
     """CLI leaves existing transcripts untouched without --overwrite."""
     write_mp3(tmp_path / "audio.mp3", [(1.0, False)])
