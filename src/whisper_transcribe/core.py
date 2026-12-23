@@ -259,7 +259,8 @@ def _merge_json(
 ) -> str:
     """Merge json / verbose_json chunk responses into one object.
 
-    Shifts segment and word times, combines text, sums durations, and resequences
+    Shifts segment and word times, combines text, uses the latest absolute
+    chunk end unless the decoder's full duration is available, and resequences
     segment IDs.
     """
     responses = [_parse_json_response(part) for part in parts]
