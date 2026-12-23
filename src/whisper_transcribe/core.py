@@ -154,7 +154,7 @@ def merge_transcripts(
         if response_format in ("json", "verbose_json"):
             response = _parse_json_response(parts[0])
             response_duration = response.get("duration")
-            if (
+            if response["text"] is not None and (
                 duration_seconds is None
                 or not isinstance(response_duration, (int, float))
                 or math.isclose(
@@ -275,7 +275,7 @@ def _merge_json(
     texts: list[str] = []
     chunk_ends: list[float] = []
     for data, start in zip(responses, starts, strict=True):
-        texts.append(str(data.get("text", "")))
+        texts.append(data["text"] or "")
         if isinstance(data.get("duration"), (int, float)):
             chunk_ends.append(start + float(data["duration"]))
         for segment in data.get("segments") or []:
@@ -294,7 +294,7 @@ def _merge_json(
 
 
 def _parse_json_response(part: str) -> dict[str, Any]:
-    """Parse one whisper.cpp JSON response or raise a transcription error."""
+    """Parse and validate a whisper.cpp JSON response."""
     try:
         data = json.loads(part)
     except json.JSONDecodeError as exc:
@@ -303,11 +303,77 @@ def _parse_json_response(part: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         msg = "whisper server returned a JSON value instead of an object"
         raise TranscriptionError(msg)
+    _validate_json_response(data)
     return data
 
 
+def _validate_json_response(data: dict[str, Any]) -> None:
+    """Validate the response fields used by JSON transcript merging."""
+    if "text" not in data:
+        msg = "whisper server JSON response has no text field"
+        raise TranscriptionError(msg)
+    if data["text"] is not None and not isinstance(data["text"], str):
+        msg = "whisper server JSON response text is not a string"
+        raise TranscriptionError(msg)
+    if "duration" in data:
+        _validate_json_number(data["duration"], "duration")
+    segments = data.get("segments")
+    if segments is not None:
+        if not isinstance(segments, list):
+            msg = "whisper server JSON response segments are not a list"
+            raise TranscriptionError(msg)
+        for index, segment in enumerate(segments):
+            _validate_json_segment(segment, index)
+
+
+def _validate_json_segment(segment: object, index: int) -> None:
+    """Validate one segment and its optional word timing objects."""
+    if not isinstance(segment, dict):
+        msg = f"whisper server JSON segment {index} is not an object"
+        raise TranscriptionError(msg)
+    for field in ("start", "end"):
+        if field in segment:
+            _validate_json_number(segment[field], f"segments[{index}].{field}")
+    words = segment.get("words")
+    if words is None:
+        return
+    if not isinstance(words, list):
+        msg = f"whisper server JSON segment {index} words are not a list"
+        raise TranscriptionError(msg)
+    for word_index, word in enumerate(words):
+        _validate_json_word(word, index, word_index)
+
+
+def _validate_json_word(word: object, segment_index: int, word_index: int) -> None:
+    """Validate one word object and its optional timing values."""
+    if not isinstance(word, dict):
+        msg = (
+            f"whisper server JSON word {word_index} in segment "
+            f"{segment_index} is not an object"
+        )
+        raise TranscriptionError(msg)
+    for field in ("start", "end", "t_dtw"):
+        if field in word:
+            location = f"segments[{segment_index}].words[{word_index}].{field}"
+            _validate_json_number(word[field], location)
+
+
+def _validate_json_number(value: object, field: str) -> None:
+    """Reject invalid JSON numeric fields with a transcription error."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        msg = f"whisper server JSON field {field} is not numeric"
+        raise TranscriptionError(msg)
+    try:
+        is_finite = math.isfinite(float(value))
+    except OverflowError:
+        is_finite = False
+    if not is_finite:
+        msg = f"whisper server JSON field {field} is not finite"
+        raise TranscriptionError(msg)
+
+
 def _shift_segment(segment: dict[str, Any], start: float) -> dict[str, Any]:
-    """Copy a json segment and its word times, shifted by ``start``."""
+    """Copy a validated json segment and its word times, shifted by ``start``."""
     shifted = dict(segment)
     for key in ("start", "end"):
         if key in shifted:

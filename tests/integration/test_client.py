@@ -37,6 +37,23 @@ def test_transcribe_raises_on_non_200() -> None:
         client.transcribe(FAKE_WAV)
 
 
+@pytest.mark.parametrize(
+    "response_format",
+    ["json", "verbose_json", "srt", "vtt", "text"],
+)
+def test_transcribe_raises_on_json_error_body_for_every_format(
+    response_format: str,
+) -> None:
+    """A JSON error body cannot be mistaken for any transcript format."""
+
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        return httpx.Response(200, json={"error": "inference failed"})
+
+    client = _make_client(httpx.MockTransport(handler))
+    with pytest.raises(TranscriptionError, match="inference failed"):
+        client.transcribe(FAKE_WAV, response_format=response_format)
+
+
 def test_transcribe_raises_on_connection_error() -> None:
     """WhisperClient.transcribe raises TranscriptionError when server is down."""
 

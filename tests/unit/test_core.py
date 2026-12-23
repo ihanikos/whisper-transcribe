@@ -454,6 +454,89 @@ def test_merge_cues_omits_empty_chunks_and_keeps_empty_vtt_header() -> None:
     assert empty_srt == ""
 
 
+@pytest.mark.parametrize(
+    "response",
+    [
+        '{"text":"x","segments":[{"start":null}]}',
+        '{"text":"x","segments":5}',
+        '{"text":"x","segments":["not an object"]}',
+        '{"text":"x","segments":[{"words":[{"end":null}]}]}',
+    ],
+)
+def test_merge_json_rejects_unexpected_segment_shapes(response: str) -> None:
+    """Malformed JSON segment and timing shapes become transcription errors."""
+    with pytest.raises(TranscriptionError):
+        merge_transcripts([response], [0.0], "verbose_json")
+
+
+@pytest.mark.parametrize("response_format", ["json", "verbose_json"])
+@pytest.mark.parametrize(
+    "parts",
+    [['{"error":"failed"}'], ['{"text":"ok"}', '{"error":"failed"}']],
+)
+def test_merge_json_requires_text_in_each_response(
+    response_format: str,
+    parts: list[str],
+) -> None:
+    """JSON chunk responses without text fail, including a lone response."""
+    with pytest.raises(TranscriptionError, match="no text field"):
+        merge_transcripts(parts, [0.0] * len(parts), response_format)
+
+
+def test_transcribe_directory_continues_after_invalid_json_shape(
+    _short_file: None,
+    tmp_path: Path,
+) -> None:
+    """A malformed response fails only its file and the batch continues."""
+    (tmp_path / "a.mp3").touch()
+    (tmp_path / "b.mp3").touch()
+
+    class SequencedClient:
+        def __init__(self) -> None:
+            self.responses = [
+                '{"text":"bad","segments":5}',
+                '{"text":"good","segments":[]}',
+            ]
+
+        def transcribe(
+            self,
+            audio: bytes,  # noqa: ARG002
+            *,
+            response_format: str = "verbose_json",  # noqa: ARG002
+            temperature: float = 0.0,  # noqa: ARG002
+        ) -> str:
+            return self.responses.pop(0)
+
+    results = transcribe_directory(
+        tmp_path,
+        SequencedClient(),
+        TranscribeOptions(response_format="verbose_json"),
+    )
+
+    assert [result.status for result in results] == ["failed", "written"]
+    assert not (tmp_path / "a.json").exists()
+    assert json.loads((tmp_path / "b.json").read_text())["text"] == "good"
+
+
+def test_merge_json_treats_null_text_as_empty() -> None:
+    """A null response text contributes no literal None to merged JSON."""
+    single = merge_transcripts(['{"text":null}'], [0.0], "json")
+    merged = merge_transcripts(
+        ['{"text":null}', '{"text":"spoken"}'],
+        [0.0, 300.0],
+        "json",
+    )
+
+    assert json.loads(single)["text"] == ""
+    assert json.loads(merged)["text"] == "spoken"
+
+
+@pytest.mark.parametrize("response", ['{"text":"","segments":[]}', '{"text":""}'])
+def test_merge_json_accepts_empty_text_and_optional_segments(response: str) -> None:
+    """Real empty server results pass with empty or missing segments."""
+    assert merge_transcripts([response], [0.0], "verbose_json") == response
+
+
 @pytest.mark.parametrize("second_rate", [48_000, 22_050])
 def test_transcribe_file_keeps_audio_across_sample_rate_change(
     second_rate: int,

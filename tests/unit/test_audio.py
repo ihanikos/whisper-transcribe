@@ -138,7 +138,7 @@ def test_chunks_keep_good_audio_after_a_long_undecodable_region(
         assert chunk_start >= last_chunk_end
         assert len(pcm) / BYTES_PER_SECOND <= MAX_CHUNK_SECONDS
         for begin, end, selected in (
-            (400 * WHISPER_SAMPLE_RATE, 410 * WHISPER_SAMPLE_RATE, quiet),
+            (291 * WHISPER_SAMPLE_RATE, 294 * WHISPER_SAMPLE_RATE, quiet),
             (710 * WHISPER_SAMPLE_RATE, 720 * WHISPER_SAMPLE_RATE, later_audio),
         ):
             overlap_start = max(begin, chunk_start)
@@ -150,7 +150,8 @@ def test_chunks_keep_good_audio_after_a_long_undecodable_region(
         last_chunk_end = chunk_end
 
     assert last_chunk_end / WHISPER_SAMPLE_RATE == pytest.approx(900.0, abs=0.15)
-    assert not quiet or max(map(abs, quiet)) < 512
+    assert len(quiet) == 3 * WHISPER_SAMPLE_RATE
+    assert max(map(abs, quiet)) < 512
     assert max(map(abs, later_audio)) > 1_000
 
 
