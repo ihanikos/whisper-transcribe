@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import array
 import struct
-from itertools import pairwise
 from typing import TYPE_CHECKING
 
 import av
@@ -72,42 +71,6 @@ def decode_to_wav_bytes(
     end of the file. Raises AudioConversionError on undecodable input.
     """
     return _wav_bytes(_decode_pcm(source, start, end))
-
-
-def plan_chunks(
-    source: Path,
-    duration: float,
-    *,
-    chunk_seconds: float = CHUNK_SECONDS,
-    tolerance: float = CHUNK_TOLERANCE,
-) -> list[tuple[float, float]]:
-    """Split ``[0, duration)`` into chunks, snapping boundaries to silence.
-
-    Each boundary on the ``chunk_seconds`` grid moves to the nearest silent
-    window midpoint within ``tolerance`` seconds, so chunk edges fall in
-    pauses instead of mid-word. Falls back to the grid point when no
-    silence is nearby.
-    """
-    spacing = min(MIN_CHUNK_SPACING, chunk_seconds / 2)
-    boundaries: list[float] = []
-    previous = 0.0
-    target = chunk_seconds
-    while target < duration - spacing:
-        point = next_chunk_boundary(
-            source,
-            target,
-            previous=previous,
-            tolerance=tolerance,
-            min_spacing=spacing,
-        )
-        point = min(point, duration - spacing)
-        if point >= duration - spacing:
-            break
-        boundaries.append(point)
-        previous = point
-        target += chunk_seconds
-    edges = [0.0, *boundaries, duration]
-    return list(pairwise(edges))
 
 
 def next_chunk_boundary(

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 import structlog.testing
 
+from tests.mp3gen import write_mp3
 from whisper_transcribe.audio import AudioConversionError
 from whisper_transcribe.client import TranscriptionError
 from whisper_transcribe.core import (
@@ -29,6 +30,10 @@ CHUNK_VTT = "WEBVTT\n\n00:00:10.000 --> 00:00:11.000\nchunk text.\n"
 class FakeClient:
     """Stub transcriber that returns a canned VTT string."""
 
+    def __init__(self) -> None:
+        """Track requests so single-chunk behavior can be asserted."""
+        self.calls = 0
+
     def transcribe(
         self,
         audio: bytes,  # noqa: ARG002
@@ -37,6 +42,7 @@ class FakeClient:
         temperature: float = 0.0,  # noqa: ARG002
     ) -> str:
         """Return the canned VTT string."""
+        self.calls += 1
         return CANNED_VTT
 
 
@@ -150,6 +156,21 @@ def test_transcribe_file_writes_only_the_transcript(
     assert result.output.suffix == ".vtt"
     assert result.output.read_text() == CANNED_VTT
     assert len(files_written) == 2  # mp3 + vtt only
+
+
+def test_transcribe_file_keeps_short_mp3_in_one_verbatim_response(
+    tmp_path: Path,
+) -> None:
+    """A real short MP3 is sent once and its response is kept verbatim."""
+    mp3 = tmp_path / "short.mp3"
+    write_mp3(mp3, [(274.0, False), (2.0, True), (4.0, False)])
+    client = FakeClient()
+
+    result = transcribe_file(mp3, client, TranscribeOptions())
+
+    assert result.status == "written"
+    assert client.calls == 1
+    assert result.output.read_text() == CANNED_VTT
 
 
 def test_transcribe_file_skips_existing_output(
@@ -386,7 +407,7 @@ def test_transcribe_file_keeps_unknown_duration_in_bounded_chunks(
     assert result.status == "written"
     assert client.calls == 3
     assert calls == [(0.0, 300.0), (300.0, 600.0), (600.0, 900.0), (900.0, 1200.0)]
-    assert all(end is not None and end - start <= 300.0 for start, end in calls)
+    assert all(end is not None and end - start <= 360.0 for start, end in calls)
 
 
 def test_transcribe_file_continues_past_an_underestimated_duration(
@@ -422,7 +443,8 @@ def test_transcribe_file_continues_past_an_underestimated_duration(
 
     assert result.status == "written"
     assert client.calls == 3
-    assert calls == [(0.0, 300.0), (300.0, 600.0), (600.0, 900.0), (900.0, 1200.0)]
+    assert calls == [(0.0, 300.0), (300.0, 660.0), (660.0, 1020.0), (1020.0, 1380.0)]
+    assert all(end is not None and end - start <= 360.0 for start, end in calls)
 
 
 def test_transcribe_directory_records_malformed_json_response(

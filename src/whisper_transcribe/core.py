@@ -12,6 +12,7 @@ import structlog
 
 from whisper_transcribe.audio import (
     CHUNK_SECONDS,
+    CHUNK_TOLERANCE,
     WAV_HEADER_SIZE,
     AudioConversionError,
     decode_to_wav_bytes,
@@ -113,9 +114,19 @@ def transcribe_file(
     parts: list[str] = []
     starts: list[float] = []
     start = 0.0
-    target = CHUNK_SECONDS
+    max_chunk_seconds = CHUNK_SECONDS + 2 * CHUNK_TOLERANCE
     while True:
-        end = next_chunk_boundary(mp3_path, target, previous=start)
+        remaining = None if duration is None else duration - start
+        if remaining is not None and remaining <= max_chunk_seconds:
+            # Give a possibly short final span a bounded window that reaches
+            # beyond the estimate. The estimate chooses the window, not EOF.
+            end = start + max_chunk_seconds
+        else:
+            end = next_chunk_boundary(
+                mp3_path,
+                start + CHUNK_SECONDS,
+                previous=start,
+            )
         wav_bytes = decode_to_wav_bytes(mp3_path, start=start, end=end)
         if len(wav_bytes) <= WAV_HEADER_SIZE and parts:
             break
@@ -130,7 +141,6 @@ def transcribe_file(
         if len(wav_bytes) <= WAV_HEADER_SIZE:
             break
         start = end
-        target += CHUNK_SECONDS
     transcript = merge_transcripts(
         parts,
         starts,

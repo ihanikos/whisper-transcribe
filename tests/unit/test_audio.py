@@ -16,7 +16,7 @@ from whisper_transcribe.audio import (
     AudioConversionError,
     _silence_midpoints,
     decode_to_wav_bytes,
-    plan_chunks,
+    next_chunk_boundary,
     probe_duration_seconds,
 )
 
@@ -118,25 +118,21 @@ def test_decode_skips_invalid_packets_and_keeps_following_audio(
     assert wav[44:] == b"recovered"
 
 
-def test_plan_chunks_snaps_boundary_to_silence(tmp_path: Path) -> None:
-    """plan_chunks moves a grid boundary onto the nearest silent window."""
+def test_next_chunk_boundary_snaps_to_nearby_silence(tmp_path: Path) -> None:
+    """Production chunk boundaries move onto nearby silence."""
     path = tmp_path / "gap.mp3"
-    duration = write_mp3(path, [(5.0, False), (4.0, True), (5.0, False)])
-    chunks = plan_chunks(path, duration, chunk_seconds=6.0, tolerance=3.0)
-    assert len(chunks) == 2
-    boundary = chunks[0][1]
-    assert boundary == pytest.approx(chunks[1][0])
+    write_mp3(path, [(5.0, False), (4.0, True), (5.0, False)])
+    boundary = next_chunk_boundary(path, 6.0, tolerance=3.0, min_spacing=3.0)
     # Silence runs 5..9 s; the midpoint nearest the 6 s grid point wins.
     assert 5.5 < boundary < 6.5
 
 
-def test_plan_chunks_falls_back_to_grid_without_silence(tmp_path: Path) -> None:
-    """plan_chunks keeps the grid point when no silence is nearby."""
+def test_next_chunk_boundary_keeps_grid_when_silence_is_absent(tmp_path: Path) -> None:
+    """Production chunk boundaries keep the grid point without nearby silence."""
     path = tmp_path / "tone.mp3"
-    duration = write_mp3(path, [(12.0, False)])
-    chunks = plan_chunks(path, duration, chunk_seconds=5.0, tolerance=2.0)
-    assert chunks[0] == (0.0, 5.0)
-    assert chunks[1] == (5.0, duration)
+    write_mp3(path, [(12.0, False)])
+    boundary = next_chunk_boundary(path, 5.0, tolerance=2.0, min_spacing=2.5)
+    assert boundary == 5.0
 
 
 def test_silence_midpoints_detects_a_quiet_run_across_window_boundaries() -> None:
@@ -147,12 +143,3 @@ def test_silence_midpoints_detects_a_quiet_run_across_window_boundaries() -> Non
     midpoints = _silence_midpoints(samples.tobytes(), 5.0)
 
     assert midpoints == [pytest.approx(5.4375)]
-
-
-def test_plan_chunks_single_chunk_for_short_file(tmp_path: Path) -> None:
-    """plan_chunks returns one span covering the file when no boundary fits."""
-    path = tmp_path / "short.mp3"
-    duration = write_mp3(path, [(10.0, False)])
-    chunks = plan_chunks(path, duration)
-    assert len(chunks) == 1
-    assert chunks[0] == (0.0, duration)
