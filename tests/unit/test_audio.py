@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import array
 import struct
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Self
 
+import av
 import pytest
 
 from tests.mp3gen import write_mp3
 from whisper_transcribe.audio import (
     WHISPER_SAMPLE_RATE,
     AudioConversionError,
+    _silence_midpoints,
     decode_to_wav_bytes,
     plan_chunks,
     probe_duration_seconds,
@@ -68,6 +72,52 @@ def test_decode_raises_for_non_audio_file(tmp_path: Path) -> None:
         decode_to_wav_bytes(path)
 
 
+def test_decode_skips_invalid_packets_and_keeps_following_audio(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A corrupt packet does not prevent decoding later packets."""
+    class BadPacket:
+        def decode(self) -> list[object]:
+            raise av.error.InvalidDataError(0, "corrupt packet")
+
+    class GoodPacket:
+        def decode(self) -> list[object]:
+            return [SimpleNamespace(pts=0)]
+
+    class FakeContainer:
+        streams = SimpleNamespace(audio=[SimpleNamespace(time_base=1)])
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def seek(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+        def demux(self, _stream: object) -> list[object]:
+            return [BadPacket(), GoodPacket()]
+
+    monkeypatch.setattr(
+        "whisper_transcribe.audio.av.open",
+        lambda _path: FakeContainer(),
+    )
+    monkeypatch.setattr(
+        "whisper_transcribe.audio.av.AudioResampler",
+        lambda **_kwargs: object(),
+    )
+    monkeypatch.setattr(
+        "whisper_transcribe.audio._resampled_bytes",
+        lambda _resampler, frame: [b"recovered"] if frame is not None else [],
+    )
+
+    wav = decode_to_wav_bytes(tmp_path / "damaged.mp3")
+
+    assert wav[44:] == b"recovered"
+
+
 def test_plan_chunks_snaps_boundary_to_silence(tmp_path: Path) -> None:
     """plan_chunks moves a grid boundary onto the nearest silent window."""
     path = tmp_path / "gap.mp3"
@@ -87,6 +137,16 @@ def test_plan_chunks_falls_back_to_grid_without_silence(tmp_path: Path) -> None:
     chunks = plan_chunks(path, duration, chunk_seconds=5.0, tolerance=2.0)
     assert chunks[0] == (0.0, 5.0)
     assert chunks[1] == (5.0, duration)
+
+
+def test_silence_midpoints_detects_a_quiet_run_across_window_boundaries() -> None:
+    """A qualifying quiet run is found regardless of its sample offset."""
+    samples = array.array("h", [1000] * 12_000)
+    samples[4_600:9_400] = array.array("h", [0] * 4_800)
+
+    midpoints = _silence_midpoints(samples.tobytes(), 5.0)
+
+    assert midpoints == [pytest.approx(5.4375)]
 
 
 def test_plan_chunks_single_chunk_for_short_file(tmp_path: Path) -> None:

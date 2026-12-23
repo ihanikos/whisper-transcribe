@@ -12,15 +12,15 @@ import structlog
 
 from whisper_transcribe.audio import (
     CHUNK_SECONDS,
+    WAV_HEADER_SIZE,
     AudioConversionError,
     decode_to_wav_bytes,
-    plan_chunks,
+    next_chunk_boundary,
     probe_duration_seconds,
 )
 from whisper_transcribe.client import TranscriptionError
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
     from pathlib import Path
 
 log = structlog.get_logger()
@@ -109,16 +109,16 @@ def transcribe_file(
     if output.exists() and not options.overwrite:
         return FileResult(mp3_path, output, "skipped", "output already exists")
     duration = probe_duration_seconds(mp3_path)
-    spans: Sequence[tuple[float, float | None]]
-    if duration is not None and duration > CHUNK_SECONDS:
-        spans = plan_chunks(mp3_path, duration)
-        log.info("chunking", file=str(mp3_path), chunks=len(spans), duration=duration)
-    else:
-        # ponytail: unknown duration -> whole file in one chunk
-        spans = [(0.0, duration)]
+    log.info("chunking", file=str(mp3_path), duration=duration)
     parts: list[str] = []
-    for start, end in spans:
+    starts: list[float] = []
+    start = 0.0
+    target = CHUNK_SECONDS
+    while True:
+        end = next_chunk_boundary(mp3_path, target, previous=start)
         wav_bytes = decode_to_wav_bytes(mp3_path, start=start, end=end)
+        if len(wav_bytes) <= WAV_HEADER_SIZE and parts:
+            break
         parts.append(
             client.transcribe(
                 wav_bytes,
@@ -126,9 +126,14 @@ def transcribe_file(
                 temperature=options.temperature,
             ),
         )
+        starts.append(start)
+        if len(wav_bytes) <= WAV_HEADER_SIZE:
+            break
+        start = end
+        target += CHUNK_SECONDS
     transcript = merge_transcripts(
         parts,
-        [start for start, _ in spans],
+        starts,
         options.response_format,
     )
     output.write_text(transcript, encoding="utf-8")
@@ -147,6 +152,8 @@ def merge_transcripts(
     verbatim.
     """
     if len(parts) == 1:
+        if response_format in ("json", "verbose_json"):
+            _parse_json_response(parts[0])
         return parts[0]
     if response_format in ("vtt", "srt"):
         return _merge_cues(parts, starts, vtt=response_format == "vtt")
@@ -186,11 +193,16 @@ def _drop_vtt_header(lines: list[str]) -> list[str]:
 def _renumber_srt(blocks: list[str]) -> list[str]:
     """Re-sequence srt cue indices so they stay unique after merging."""
     renumbered = []
-    for number, block in enumerate(blocks, 1):
-        lines = block.splitlines()
-        if lines and lines[0].isdigit():
-            lines[0] = str(number)
-        renumbered.append("\n".join(lines))
+    number = 1
+    for block in blocks:
+        cues = []
+        for cue in re.split(r"\n\s*\n", block.strip()):
+            lines = cue.splitlines()
+            if lines and lines[0].isdigit():
+                lines[0] = str(number)
+                number += 1
+            cues.append("\n".join(lines))
+        renumbered.append("\n\n".join(cues))
     return renumbered
 
 
@@ -225,55 +237,66 @@ def _seconds_to_clock(total: float) -> str:
 def _merge_json(parts: list[str], starts: list[float]) -> str:
     """Merge json / verbose_json chunk responses into one object.
 
-    Shifts ``segments[].start/end`` (seconds), ``transcription[].offsets``
-    (milliseconds), and ``transcription[].timestamps`` (clock strings), and
-    concatenates ``text``.
+    Shifts segment and word times, combines text, sums durations, and resequences
+    segment IDs.
     """
-    merged: dict[str, Any] = json.loads(parts[0])
+    responses = [_parse_json_response(part) for part in parts]
+    merged = dict(responses[0])
     segments: list[Any] = []
-    transcriptions: list[Any] = []
     texts: list[str] = []
-    for part, start in zip(parts, starts, strict=True):
-        data = json.loads(part)
+    durations: list[float] = []
+    for data, start in zip(responses, starts, strict=True):
         texts.append(str(data.get("text", "")))
-        segments.extend(
-            _shift_segment(segment, start) for segment in data.get("segments") or []
-        )
-        transcriptions.extend(
-            _shift_transcription_entry(entry, start)
-            for entry in data.get("transcription") or []
-        )
+        if isinstance(data.get("duration"), (int, float)):
+            durations.append(float(data["duration"]))
+        for segment in data.get("segments") or []:
+            shifted = _shift_segment(segment, start)
+            if "id" in shifted:
+                shifted["id"] = len(segments)
+            segments.append(shifted)
+    merged["text"] = " ".join(text.strip() for text in texts if text.strip())
     if segments:
         merged["segments"] = segments
-        merged["text"] = " ".join(text for text in texts if text)
-    if transcriptions:
-        merged["transcription"] = transcriptions
+    if durations:
+        merged["duration"] = sum(durations)
     return json.dumps(merged, ensure_ascii=False, indent=2)
 
 
+def _parse_json_response(part: str) -> dict[str, Any]:
+    """Parse one whisper.cpp JSON response or raise a transcription error."""
+    try:
+        data = json.loads(part)
+    except json.JSONDecodeError as exc:
+        msg = "whisper server returned malformed JSON"
+        raise TranscriptionError(msg) from exc
+    if not isinstance(data, dict):
+        msg = "whisper server returned a JSON value instead of an object"
+        raise TranscriptionError(msg)
+    return data
+
+
 def _shift_segment(segment: dict[str, Any], start: float) -> dict[str, Any]:
-    """Copy a json segment with ``start``/``end`` moved forward by ``start``."""
+    """Copy a json segment and its word times, shifted by ``start``."""
     shifted = dict(segment)
     for key in ("start", "end"):
         if key in shifted:
             shifted[key] = float(shifted[key]) + start
+    words = shifted.get("words")
+    if isinstance(words, list):
+        shifted["words"] = [
+            {
+                **word,
+                **{
+                    key: float(word[key]) + start
+                    for key in ("start", "end")
+                    if key in word
+                },
+            }
+            if isinstance(word, dict)
+            else word
+            for word in words
+        ]
     return shifted
-
-
-def _shift_transcription_entry(entry: dict[str, Any], start: float) -> dict[str, Any]:
-    """Shift a verbose_json entry's offsets (ms) and timestamps (clock)."""
-    offsets = entry.get("offsets")
-    if offsets:
-        for key in ("from", "to"):
-            if key in offsets:
-                offsets[key] += round(start * 1000)
-    timestamps = entry.get("timestamps")
-    if timestamps:
-        for key in ("from", "to"):
-            value = timestamps.get(key)
-            if isinstance(value, str):
-                timestamps[key] = _seconds_to_clock(_clock_to_seconds(value) + start)
-    return entry
 
 
 def transcribe_directory(

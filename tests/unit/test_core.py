@@ -78,9 +78,14 @@ class FailingClient:
         raise TranscriptionError(msg)
 
 
-def _fake_decode(path: Path, *, start: float = 0.0, end: float | None = None) -> bytes:  # noqa: ARG001
-    """Return minimal fake WAV bytes without decoding audio."""
-    return b"RIFF\x00\x00\x00\x00WAVEdata\x00\x00\x00\x00"
+def _fake_decode(
+    path: Path,  # noqa: ARG001
+    *,
+    start: float = 0.0,
+    end: float | None = None,  # noqa: ARG001
+) -> bytes:
+    """Return a small WAV marker for the first bounded audio chunk."""
+    return b"\x00" * (46 if start == 0 else 44)
 
 
 @pytest.fixture()
@@ -89,6 +94,10 @@ def _short_file(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "whisper_transcribe.core.probe_duration_seconds",
         lambda _p: 1.0,
+    )
+    monkeypatch.setattr(
+        "whisper_transcribe.core.next_chunk_boundary",
+        lambda _p, target, **_kwargs: target,
     )
     monkeypatch.setattr("whisper_transcribe.core.decode_to_wav_bytes", _fake_decode)
 
@@ -181,10 +190,13 @@ def test_transcribe_file_merges_chunks_with_shifted_timestamps(
         lambda _p: 620.0,
     )
     monkeypatch.setattr(
-        "whisper_transcribe.core.plan_chunks",
-        lambda _p, _d: [(0.0, 300.0), (300.0, 620.0)],
+        "whisper_transcribe.core.next_chunk_boundary",
+        lambda _p, target, **_kwargs: target,
     )
-    monkeypatch.setattr("whisper_transcribe.core.decode_to_wav_bytes", _fake_decode)
+    monkeypatch.setattr(
+        "whisper_transcribe.core.decode_to_wav_bytes",
+        lambda _p, *, start=0.0, **_kwargs: b"\x00" * (46 if start < 600 else 44),
+    )
     mp3 = tmp_path / "long.mp3"
     mp3.touch()
     client = ChunkVTTClient()
@@ -208,10 +220,13 @@ def test_transcribe_file_failure_mid_chunks_leaves_no_output(
         lambda _p: 620.0,
     )
     monkeypatch.setattr(
-        "whisper_transcribe.core.plan_chunks",
-        lambda _p, _d: [(0.0, 300.0), (300.0, 620.0)],
+        "whisper_transcribe.core.next_chunk_boundary",
+        lambda _p, target, **_kwargs: target,
     )
-    monkeypatch.setattr("whisper_transcribe.core.decode_to_wav_bytes", _fake_decode)
+    monkeypatch.setattr(
+        "whisper_transcribe.core.decode_to_wav_bytes",
+        lambda _p, *, start=0.0, **_kwargs: b"\x00" * (46 if start < 600 else 44),
+    )
     mp3 = tmp_path / "long.mp3"
     mp3.touch()
     client = ChunkVTTClient(calls=1)
@@ -233,6 +248,7 @@ def test_transcribe_directory_continues_after_failure(
 
 
 def test_transcribe_directory_logs_start_and_duration(
+    monkeypatch: pytest.MonkeyPatch,
     _short_file: None,
     tmp_path: Path,
 ) -> None:
@@ -240,6 +256,7 @@ def test_transcribe_directory_logs_start_and_duration(
     mp3 = tmp_path / "audio.mp3"
     mp3.touch()
     with structlog.testing.capture_logs() as logs:
+        monkeypatch.setattr("whisper_transcribe.core.log", structlog.get_logger())
         transcribe_directory(tmp_path, FakeClient(), TranscribeOptions())
     events = [entry["event"] for entry in logs]
     assert "batch_started" in events
@@ -254,12 +271,21 @@ def test_merge_transcripts_single_part_is_verbatim() -> None:
 
 
 def test_merge_transcripts_srt_shifts_and_renumbers() -> None:
-    """Srt chunks get shifted timestamps and unique cue numbers."""
-    part = "1\n00:00:10,000 --> 00:00:11,000\ntext\n"
-    merged = merge_transcripts([part, part], [0.0, 60.0], "srt")
+    """SRT cues across chunks get shifted and numbered in order."""
+    first = (
+        "1\n00:00:10,000 --> 00:00:11,000\nfirst\n\n"
+        "2\n00:00:12,000 --> 00:00:13,000\nsecond\n"
+    )
+    second = (
+        "1\n00:00:10,000 --> 00:00:11,000\nthird\n\n"
+        "2\n00:00:12,000 --> 00:00:13,000\nfourth\n"
+    )
+    merged = merge_transcripts([first, second], [0.0, 60.0], "srt")
     assert merged == (
-        "1\n00:00:10,000 --> 00:00:11,000\ntext\n\n"
-        "2\n00:01:10,000 --> 00:01:11,000\ntext\n"
+        "1\n00:00:10,000 --> 00:00:11,000\nfirst\n\n"
+        "2\n00:00:12,000 --> 00:00:13,000\nsecond\n\n"
+        "3\n00:01:10,000 --> 00:01:11,000\nthird\n\n"
+        "4\n00:01:12,000 --> 00:01:13,000\nfourth\n"
     )
 
 
@@ -269,37 +295,180 @@ def test_merge_transcripts_text_joins_lines() -> None:
     assert merged == "first\nsecond\n"
 
 
-def test_merge_transcripts_json_shifts_segments() -> None:
-    """Json chunk segments are shifted and concatenated."""
-    first = '{"text": "hello", "segments": [{"start": 10.0, "end": 11.0}]}'
-    second = '{"text": "world", "segments": [{"start": 5.0, "end": 6.0}]}'
+def test_merge_transcripts_json_joins_text_without_segments() -> None:
+    """Plain whisper.cpp JSON responses retain text from every chunk."""
+    first = '{"text": "first chunk"}'
+    second = '{"text": "second chunk"}'
     merged = json.loads(merge_transcripts([first, second], [0.0, 300.0], "json"))
-    assert merged["text"] == "hello world"
-    assert merged["segments"] == [
-        {"start": 10.0, "end": 11.0},
-        {"start": 305.0, "end": 306.0},
+    assert merged == {"text": "first chunk second chunk"}
+
+
+def test_merge_transcripts_verbose_json_shifts_segments_and_word_times() -> None:
+    """verbose_json durations, segment IDs, and word times cover all chunks."""
+    first = json.dumps(
+        {
+            "task": "transcribe",
+            "language": "en",
+            "duration": 2.0,
+            "text": "first",
+            "segments": [
+                {
+                    "id": 0,
+                    "start": 0.1,
+                    "end": 1.2,
+                    "text": "first",
+                    "words": [{"word": "first", "start": 0.2, "end": 0.8}],
+                },
+            ],
+        },
+    )
+    second = json.dumps(
+        {
+            "task": "transcribe",
+            "language": "en",
+            "duration": 3.0,
+            "text": "second",
+            "segments": [
+                {
+                    "id": 0,
+                    "start": 0.3,
+                    "end": 1.4,
+                    "text": "second",
+                    "words": [{"word": "second", "start": 0.4, "end": 1.0}],
+                },
+            ],
+        },
+    )
+    merged = json.loads(
+        merge_transcripts([first, second], [0.0, 300.0], "verbose_json"),
+    )
+    assert merged["text"] == "first second"
+    assert merged["duration"] == 5.0
+    assert [segment["id"] for segment in merged["segments"]] == [0, 1]
+    assert merged["segments"][1]["start"] == 300.3
+    assert merged["segments"][1]["end"] == 301.4
+    assert merged["segments"][1]["words"] == [
+        {"word": "second", "start": 300.4, "end": 301.0},
     ]
 
 
-def test_merge_transcripts_verbose_json_shifts_offsets() -> None:
-    """verbose_json offsets (ms) and timestamps (clock) are shifted."""
-    first = (
-        '{"transcription": [{"offsets": {"from": 0, "to": 1000},'
-        ' "timestamps": {"from": "00:00:00.000", "to": "00:00:01.000"},'
-        ' "text": "a"}]}'
+def test_transcribe_file_keeps_unknown_duration_in_bounded_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Unknown-duration recordings are decoded in bounded windows through EOF."""
+    calls: list[tuple[float, float | None]] = []
+    monkeypatch.setattr(
+        "whisper_transcribe.core.probe_duration_seconds",
+        lambda _p: None,
     )
-    second = (
-        '{"transcription": [{"offsets": {"from": 500, "to": 1500},'
-        ' "timestamps": {"from": "00:00:00.500", "to": "00:00:01.500"},'
-        ' "text": "b"}]}'
+    monkeypatch.setattr(
+        "whisper_transcribe.core.next_chunk_boundary",
+        lambda _p, target, **_kwargs: target,
     )
-    merged = json.loads(merge_transcripts([first, second], [0.0, 60.0], "verbose_json"))
-    second_entry = merged["transcription"][1]
-    assert second_entry["offsets"] == {"from": 60500, "to": 61500}
-    assert second_entry["timestamps"] == {
-        "from": "00:01:00.500",
-        "to": "00:01:01.500",
-    }
+
+    def decode(
+        _path: Path,
+        *,
+        start: float = 0.0,
+        end: float | None = None,
+    ) -> bytes:
+        calls.append((start, end))
+        return b"\x00" * (46 if start < 650 else 44)
+
+    monkeypatch.setattr("whisper_transcribe.core.decode_to_wav_bytes", decode)
+    mp3 = tmp_path / "unknown.mp3"
+    mp3.touch()
+    client = ChunkVTTClient()
+
+    result = transcribe_file(mp3, client, TranscribeOptions())
+
+    assert result.status == "written"
+    assert client.calls == 3
+    assert calls == [(0.0, 300.0), (300.0, 600.0), (600.0, 900.0), (900.0, 1200.0)]
+    assert all(end is not None and end - start <= 300.0 for start, end in calls)
+
+
+def test_transcribe_file_continues_past_an_underestimated_duration(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An underestimated duration does not cut off the final audio span."""
+    calls: list[tuple[float, float | None]] = []
+    monkeypatch.setattr(
+        "whisper_transcribe.core.probe_duration_seconds",
+        lambda _p: 620.0,
+    )
+    monkeypatch.setattr(
+        "whisper_transcribe.core.next_chunk_boundary",
+        lambda _p, target, **_kwargs: target,
+    )
+
+    def decode(
+        _path: Path,
+        *,
+        start: float = 0.0,
+        end: float | None = None,
+    ) -> bytes:
+        calls.append((start, end))
+        return b"\x00" * (46 if start < 740 else 44)
+
+    monkeypatch.setattr("whisper_transcribe.core.decode_to_wav_bytes", decode)
+    mp3 = tmp_path / "underestimated.mp3"
+    mp3.touch()
+    client = ChunkVTTClient()
+
+    result = transcribe_file(mp3, client, TranscribeOptions())
+
+    assert result.status == "written"
+    assert client.calls == 3
+    assert calls == [(0.0, 300.0), (300.0, 600.0), (600.0, 900.0), (900.0, 1200.0)]
+
+
+def test_transcribe_directory_records_malformed_json_response(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A malformed chunk response marks its file failed and keeps the batch running."""
+    monkeypatch.setattr(
+        "whisper_transcribe.core.probe_duration_seconds",
+        lambda _p: 620.0,
+    )
+    monkeypatch.setattr(
+        "whisper_transcribe.core.next_chunk_boundary",
+        lambda _p, target, **_kwargs: target,
+    )
+    monkeypatch.setattr(
+        "whisper_transcribe.core.decode_to_wav_bytes",
+        lambda _p, *, start=0.0, **_kwargs: b"\x00" * (46 if start < 600 else 44),
+    )
+
+    class MalformedJSONClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def transcribe(
+            self,
+            audio: bytes,  # noqa: ARG002
+            *,
+            response_format: str = "json",  # noqa: ARG002
+            temperature: float = 0.0,  # noqa: ARG002
+        ) -> str:
+            self.calls += 1
+            return '{"text":"first"}' if self.calls == 1 else "not json"
+
+    (tmp_path / "a.mp3").touch()
+    client = MalformedJSONClient()
+    results = transcribe_directory(
+        tmp_path,
+        client,
+        TranscribeOptions(response_format="json"),
+    )
+
+    assert client.calls == 2
+    assert results[0].status == "failed"
+    assert "malformed JSON" in results[0].detail
+    assert not (tmp_path / "a.json").exists()
 
 
 def test_transcribe_directory_records_conversion_failure(

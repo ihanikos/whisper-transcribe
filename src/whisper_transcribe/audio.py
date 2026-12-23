@@ -18,6 +18,8 @@ import av
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from av.audio.stream import AudioStream
+
 # whisper.cpp models operate on 16 kHz mono PCM audio.
 WHISPER_SAMPLE_RATE = 16_000
 
@@ -33,7 +35,7 @@ SILENCE_THRESHOLD = 512
 SILENCE_MIN_SECONDS = 0.3
 
 # Canonical PCM WAV header length (RIFF + fmt + data chunk headers).
-_WAV_HEADER_SIZE = 44
+WAV_HEADER_SIZE = 44
 
 
 class AudioConversionError(RuntimeError):
@@ -91,9 +93,14 @@ def plan_chunks(
     previous = 0.0
     target = chunk_seconds
     while target < duration - spacing:
-        point = _snap_to_silence(source, target, tolerance)
+        point = next_chunk_boundary(
+            source,
+            target,
+            previous=previous,
+            tolerance=tolerance,
+            min_spacing=spacing,
+        )
         point = min(point, duration - spacing)
-        point = max(point, previous + spacing)
         if point >= duration - spacing:
             break
         boundaries.append(point)
@@ -101,6 +108,19 @@ def plan_chunks(
         target += chunk_seconds
     edges = [0.0, *boundaries, duration]
     return list(pairwise(edges))
+
+
+def next_chunk_boundary(
+    source: Path,
+    target: float,
+    *,
+    previous: float = 0.0,
+    tolerance: float = CHUNK_TOLERANCE,
+    min_spacing: float = MIN_CHUNK_SPACING,
+) -> float:
+    """Return a silence-aligned boundary near ``target`` after ``previous``."""
+    point = _snap_to_silence(source, target, tolerance)
+    return max(point, previous + min_spacing)
 
 
 def _decode_pcm(source: Path, start: float, end: float | None) -> bytes:
@@ -121,20 +141,34 @@ def _decode_pcm(source: Path, start: float, end: float | None) -> bytes:
                 rate=WHISPER_SAMPLE_RATE,
             )
             chunks: list[bytes] = []
-            for frame in container.decode(stream):
-                if frame.pts is None:
-                    continue
-                frame_time = float(frame.pts * stream.time_base)
-                if frame_time < start:
-                    continue
-                if end is not None and frame_time >= end:
+            reached_end = False
+            for packet in container.demux(stream):
+                frames = _decode_packet(packet)
+                for frame in frames:
+                    if frame.pts is None:
+                        continue
+                    frame_time = float(frame.pts * stream.time_base)
+                    if frame_time < start:
+                        continue
+                    if end is not None and frame_time >= end:
+                        reached_end = True
+                        break
+                    chunks.extend(_resampled_bytes(resampler, frame))
+                if reached_end:
                     break
-                chunks.extend(_resampled_bytes(resampler, frame))
             chunks.extend(_resampled_bytes(resampler, None))
     except av.FFmpegError as exc:
         msg = f"failed to decode {source}: {exc}"
         raise AudioConversionError(msg) from exc
     return b"".join(chunks)
+
+
+def _decode_packet(packet: av.Packet[AudioStream]) -> list[av.AudioFrame]:
+    """Return decoded packet frames, skipping a packet with invalid data."""
+    try:
+        return packet.decode()
+    except av.error.InvalidDataError:
+        return []
 
 
 def _resampled_bytes(
@@ -170,12 +204,31 @@ def _silence_midpoints(pcm: bytes, window_start: float) -> list[float]:
     """
     samples = array.array("h", pcm)
     size = int(WHISPER_SAMPLE_RATE * SILENCE_MIN_SECONDS)
-    midpoints = []
-    for offset in range(0, len(samples) - size + 1, size):
-        window = samples[offset : offset + size]
-        lowest, highest = min(window), max(window)
-        if max(highest, -lowest) < SILENCE_THRESHOLD:
-            midpoints.append(window_start + (offset + size / 2) / WHISPER_SAMPLE_RATE)
+    midpoints: list[float] = []
+
+    def add_run(start: int, end: int) -> None:
+        if end - start < size:
+            return
+        last_start = end - size
+        last_sampled: int | None = None
+        for sample_start in range(start, last_start + 1, size // 2):
+            midpoint = window_start + (sample_start + size / 2) / WHISPER_SAMPLE_RATE
+            midpoints.append(midpoint)
+            last_sampled = sample_start
+        if last_sampled != last_start:
+            midpoint = window_start + (last_start + size / 2) / WHISPER_SAMPLE_RATE
+            midpoints.append(midpoint)
+
+    quiet_start: int | None = None
+    for offset, sample in enumerate(samples):
+        if abs(sample) < SILENCE_THRESHOLD:
+            if quiet_start is None:
+                quiet_start = offset
+        elif quiet_start is not None:
+            add_run(quiet_start, offset)
+            quiet_start = None
+    if quiet_start is not None and len(samples) - quiet_start >= size:
+        add_run(quiet_start, len(samples))
     return midpoints
 
 
@@ -184,7 +237,7 @@ def _wav_bytes(pcm: bytes) -> bytes:
     header = struct.pack(
         "<4sI4s4sIHHIIHH4sI",
         b"RIFF",
-        _WAV_HEADER_SIZE - 8 + len(pcm),
+        WAV_HEADER_SIZE - 8 + len(pcm),
         b"WAVE",
         b"fmt ",
         16,  # fmt chunk size
