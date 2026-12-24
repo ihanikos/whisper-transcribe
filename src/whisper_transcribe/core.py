@@ -276,6 +276,20 @@ def _merge_json(
     """
     responses = [_parse_json_response(part) for part in parts]
     merged = dict(responses[0])
+    metadata = next(
+        (data for data in responses if (data["text"] or "").strip()),
+        responses[0],
+    )
+    for field in (
+        "language",
+        "detected_language",
+        "detected_language_probability",
+        "language_probabilities",
+    ):
+        if field in metadata:
+            merged[field] = metadata[field]
+        else:
+            merged.pop(field, None)
     segments: list[Any] = []
     texts: list[str] = []
     chunk_ends: list[float] = []

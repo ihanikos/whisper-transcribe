@@ -971,6 +971,69 @@ def test_merge_transcripts_verbose_json_uses_latest_absolute_chunk_end() -> None
     ]
 
 
+def test_merge_verbose_json_uses_language_fields_from_first_chunk_with_text() -> None:
+    """All language fields come from the first chunk that contains speech."""
+    empty = json.dumps(
+        {
+            "text": "",
+            "language": "en",
+            "detected_language": "English",
+            "detected_language_probability": 0.31,
+            "language_probabilities": {"en": 0.31},
+        },
+    )
+    spoken = json.dumps(
+        {
+            "text": "Hei.",
+            "language": "fi",
+            "detected_language": "Finnish",
+            "detected_language_probability": 0.98,
+            "language_probabilities": {"fi": 0.98},
+        },
+    )
+
+    merged = json.loads(
+        merge_transcripts([empty, spoken], [0.0, 300.0], "verbose_json"),
+    )
+
+    assert merged["text"] == "Hei."
+    assert merged["language"] == "fi"
+    assert merged["detected_language"] == "Finnish"
+    assert merged["detected_language_probability"] == 0.98
+    assert merged["language_probabilities"] == {"fi": 0.98}
+
+
+def test_merge_verbose_json_falls_back_to_first_language_fields_if_all_empty() -> None:
+    """Language fields fall back to the first chunk when no chunk has text."""
+    first = json.dumps(
+        {
+            "text": "",
+            "language": "en",
+            "detected_language": "English",
+            "detected_language_probability": 0.31,
+            "language_probabilities": {"en": 0.31},
+        },
+    )
+    second = json.dumps(
+        {
+            "text": "  ",
+            "language": "fi",
+            "detected_language": "Finnish",
+            "detected_language_probability": 0.98,
+            "language_probabilities": {"fi": 0.98},
+        },
+    )
+
+    merged = json.loads(
+        merge_transcripts([first, second], [0.0, 300.0], "verbose_json"),
+    )
+
+    assert merged["language"] == "en"
+    assert merged["detected_language"] == "English"
+    assert merged["detected_language_probability"] == 0.31
+    assert merged["language_probabilities"] == {"en": 0.31}
+
+
 def test_transcribe_directory_fails_when_no_mp3_packet_decodes(
     tmp_path: Path,
 ) -> None:

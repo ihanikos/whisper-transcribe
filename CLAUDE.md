@@ -17,10 +17,13 @@ Batch-transcribes .mp3/.MP3 files via the local whisper.cpp server.
 **Memory stays bounded regardless of recording length.** PyAV decodes the
 MP3 once in order. A bounded PCM buffer yields chunks at nearby silence, or
 at the five-minute grid when no silence is available. The final buffer is
-yielded only at decoder EOF. Undecodable packets add silence for their
-duration so later audio keeps its absolute timestamp; a file with no
-decodable packet fails. Gap-only chunks are skipped while their time remains
-in the file timeline, including the total duration reported by JSON output.
+yielded only at decoder EOF. Undecodable packets with a valid MPEG audio
+header add silence for one frame using the rate from that header. For standard
+bitrates, the packet size must match the header-derived frame length. Damage
+that destroys frame headers has no knowable duration, so later audio can move
+earlier. A file with no decodable packet fails. Gap-only chunks are skipped
+while their time remains in the file timeline, including the total duration
+reported by JSON output.
 WAV headers and payloads exist only in memory, and only the transcript output
 file (`.vtt`, `.srt`, etc.) is written.
 

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import tempfile
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import httpx
 import pytest
@@ -11,9 +13,6 @@ import pytest
 from tests.mp3gen import write_mp3
 from whisper_transcribe.__main__ import EXIT_BAD_USAGE, EXIT_FAILURES, EXIT_OK, main
 from whisper_transcribe.audio import MAX_CHUNK_SECONDS
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 CANNED_VTT = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello world.\n"
 
@@ -67,10 +66,37 @@ def test_cli_transcribes_chunked_mp3_without_temporary_wav_files(
     )
     assert duration > MAX_CHUNK_SECONDS
 
-    code = main([str(recording_dir)])
+    log_file = tmp_path / "whisper-transcribe.log"
+    transcript = mp3.with_suffix(".vtt").resolve()
+    allowed_writes = {transcript, log_file.resolve()}
+    writes: list[Path] = []
+    audit_active = True
+
+    def audit_open(event: str, args: tuple[object, ...]) -> None:
+        if not audit_active or event != "open" or len(args) < 3:
+            return
+        path, mode, flags = args[:3]
+        is_write_mode = isinstance(mode, str) and any(c in mode for c in "wax+")
+        is_write_flag = isinstance(flags, int) and bool(
+            flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND),
+        )
+        if (is_write_mode or is_write_flag) and isinstance(path, (str, os.PathLike)):
+            writes.append(Path(path).resolve())
+
+    monkeypatch.setattr(
+        "whisper_transcribe.logging_config.get_log_file_path",
+        lambda: log_file,
+    )
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    sys.addaudithook(audit_open)
+    try:
+        code = main([str(recording_dir)])
+    finally:
+        audit_active = False
 
     assert code == EXIT_OK
     assert len(_mock_server) > 1
+    assert set(writes) == allowed_writes
     assert {path.name for path in recording_dir.iterdir()} == {"long.mp3", "long.vtt"}
     assert list(system_temp.iterdir()) == []
 
