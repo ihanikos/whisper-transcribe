@@ -33,6 +33,11 @@ SILENCE_MIN_SECONDS = 0.3
 # Canonical PCM WAV header length (RIFF + fmt + data chunk headers).
 WAV_HEADER_SIZE = 44
 
+MPEG_AUDIO_HEADER_SIZE = 4
+MPEG_AUDIO_SYNC_MASK = 0xFFE00000
+MPEG_AUDIO_RESERVED_BITRATE_INDEX = 0b1111
+MPEG_AUDIO_RESERVED_SAMPLE_RATE_INDEX = 0b11
+
 
 class AudioConversionError(RuntimeError):
     """Raised when an audio file cannot be decoded or chunked."""
@@ -207,8 +212,8 @@ def _iter_wav_chunks(
     """Decode ``source`` once and yield absolute-start, in-memory WAV chunks.
 
     Decoded PCM stays in a bounded buffer while the MP3 demuxer and decoder
-    advance sequentially. Undecodable packets are represented by silence of
-    their packet duration, preserving timestamps for later audio.
+    advance sequentially. Undecodable packets with a valid MPEG audio header
+    are represented by silence of their packet duration.
     """
     try:
         with av.open(str(source)) as container:
@@ -291,11 +296,16 @@ def _decode_packet(
     stream: AudioStream,
     source: Path,
 ) -> tuple[list[av.AudioFrame], Fraction]:
-    """Decode one packet, returning its missing duration after invalid data."""
+    """Decode one packet, returning its duration only for damaged MP3 frames."""
     try:
         return packet.decode(), Fraction(0)
     except av.error.InvalidDataError as exc:
         if not packet.size:
+            return [], Fraction(0)
+        if not _is_valid_mpeg_audio_header(
+            bytes(packet)[:4],
+            stream.codec_context.sample_rate,
+        ):
             return [], Fraction(0)
         if packet.duration and packet.duration > 0:
             time_base = packet.time_base or stream.time_base
@@ -314,6 +324,32 @@ def _decode_packet(
             msg = f"cannot preserve the duration of an undecodable packet in {source}"
             raise AudioConversionError(msg) from exc
         return [], Fraction(frame_size * WHISPER_SAMPLE_RATE, sample_rate)
+
+
+def _is_valid_mpeg_audio_header(header: bytes, sample_rate: int) -> bool:
+    """Check an MPEG Layer III frame header against the stream sample rate."""
+    if len(header) < MPEG_AUDIO_HEADER_SIZE:
+        return False
+    bits = int.from_bytes(header[:MPEG_AUDIO_HEADER_SIZE], "big")
+    if bits & MPEG_AUDIO_SYNC_MASK != MPEG_AUDIO_SYNC_MASK:
+        return False
+
+    version = (bits >> 19) & 0b11
+    layer = (bits >> 17) & 0b11
+    bit_rate_index = (bits >> 12) & 0b1111
+    sample_rate_index = (bits >> 10) & 0b11
+    if (
+        version == 0b01
+        or layer != 0b01
+        or bit_rate_index == MPEG_AUDIO_RESERVED_BITRATE_INDEX
+        or sample_rate_index == MPEG_AUDIO_RESERVED_SAMPLE_RATE_INDEX
+    ):
+        return False
+
+    base_rates = (44_100, 48_000, 32_000)
+    version_divisors = {0b11: 1, 0b10: 2, 0b00: 4}
+    frame_rate = base_rates[sample_rate_index] // version_divisors[version]
+    return frame_rate == sample_rate
 
 
 def _append_gap(

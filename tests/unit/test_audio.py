@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import array
+import hashlib
 import struct
+import zlib
 from typing import TYPE_CHECKING
 
 import av
@@ -16,12 +18,19 @@ from whisper_transcribe.audio import (
     WAV_HEADER_SIZE,
     WHISPER_SAMPLE_RATE,
     AudioConversionError,
+    _ChunkBuffer,
+    _is_valid_mpeg_audio_header,
+    _iter_packet_results,
     _silence_midpoints,
     iter_wav_chunks,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from fractions import Fraction
     from pathlib import Path
+
+    from av.audio.stream import AudioStream
 
 BYTES_PER_SECOND = WHISPER_SAMPLE_RATE * 2
 
@@ -73,6 +82,134 @@ def test_wav_chunks_recombine_to_one_sequential_decode(tmp_path: Path) -> None:
     assert chunks[0][0] == 0.0
     assert chunks[1][0] == pytest.approx(
         len(chunks[0][1][WAV_HEADER_SIZE:]) / BYTES_PER_SECOND,
+    )
+
+
+def test_chunk_stream_yields_before_reading_mp3_eof(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The first chunk is emitted while packets remain unread."""
+    path = tmp_path / "long.mp3"
+    write_mp3(path, [(MAX_CHUNK_SECONDS + 2.0, False)], bit_rate=32_000)
+    with av.open(str(path)) as container:
+        stream = container.streams.audio[0]
+        total_packets = sum(1 for _ in container.demux(stream))
+
+    packets_read = 0
+    original_iter = _iter_packet_results
+
+    def track_reads(
+        packets: Iterator[av.Packet[AudioStream]],
+        stream: AudioStream,
+        source: Path,
+    ) -> Iterator[tuple[list[av.AudioFrame], Fraction]]:
+        def count_packets() -> Iterator[av.Packet[AudioStream]]:
+            nonlocal packets_read
+            for packet in packets:
+                packets_read += 1
+                yield packet
+
+        yield from original_iter(count_packets(), stream, source)
+
+    monkeypatch.setattr(
+        "whisper_transcribe.audio._iter_packet_results",
+        track_reads,
+    )
+
+    first = next(iter(iter_wav_chunks(path)))
+
+    assert packets_read < total_packets
+    assert len(first[1]) <= _ChunkBuffer().max_bytes + WAV_HEADER_SIZE
+
+
+def test_gap_buffer_is_bounded_when_the_first_chunk_is_yielded() -> None:
+    """A long missing region does not fill the PCM buffer before chunking."""
+    chunk_buffer = _ChunkBuffer()
+    list(chunk_buffer.append_pcm(bytes(WHISPER_SAMPLE_RATE * 2)))
+    chunks = chunk_buffer.append_silence(chunk_buffer.max_samples * 3)
+
+    first = next(chunks)
+
+    assert first[0] == 0.0
+    assert len(chunk_buffer.pcm) <= chunk_buffer.max_bytes
+    assert len(first[1]) <= chunk_buffer.max_bytes + WAV_HEADER_SIZE
+
+
+def test_joined_mp3_with_cover_art_does_not_shift_later_timestamps(
+    tmp_path: Path,
+) -> None:
+    """Cover art bytes between MP3s add no silence to the audio timeline."""
+    first_mp3 = tmp_path / "first.mp3"
+    later_mp3 = tmp_path / "later.mp3"
+    joined_mp3 = tmp_path / "joined.mp3"
+    write_mp3(first_mp3, [(2.0, False)], include_metadata=False)
+    write_mp3(later_mp3, [(2.0, False)], include_metadata=False)
+    cover_art = _png_cover_art()
+    valid_header_count = sum(
+        _is_valid_mpeg_audio_header(cover_art[offset : offset + 4], 44_100)
+        for offset in range(len(cover_art) - 3)
+    )
+    joined_mp3.write_bytes(
+        first_mp3.read_bytes() + _cover_art_tag(cover_art) + later_mp3.read_bytes(),
+    )
+
+    joined_stream = iter_wav_chunks(joined_mp3)
+    list(joined_stream)
+    expected_durations: list[float] = []
+    for path in (first_mp3, later_mp3):
+        source_stream = iter_wav_chunks(path)
+        list(source_stream)
+        assert source_stream.duration_seconds is not None
+        expected_durations.append(source_stream.duration_seconds)
+    expected_duration = sum(expected_durations)
+
+    assert valid_header_count == 0
+    assert joined_stream.duration_seconds == pytest.approx(
+        expected_duration,
+        abs=0.08,
+    )
+
+
+def _png_cover_art() -> bytes:
+    """Create a small valid PNG with deterministic noisy pixel data."""
+    width = height = 128
+    pixels = hashlib.shake_256(b"cover-art-test-0").digest(width * height * 3)
+    scanlines = b"".join(
+        b"\x00" + pixels[row * width * 3 : (row + 1) * width * 3]
+        for row in range(height)
+    )
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", header)
+        + _png_chunk(b"IDAT", zlib.compress(scanlines))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    """Encode one PNG chunk with its length and checksum."""
+    checksum = zlib.crc32(kind + data)
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", checksum)
+
+
+def _cover_art_tag(image: bytes) -> bytes:
+    """Encode an ID3v2.4 APIC front-cover frame around PNG data."""
+    picture = b"\x00image/png\x00\x03\x00" + image
+    frame = b"APIC" + _synchsafe(len(picture)) + b"\x00\x00" + picture
+    return b"ID3\x04\x00\x00" + _synchsafe(len(frame)) + frame
+
+
+def _synchsafe(value: int) -> bytes:
+    """Encode an ID3v2.4 synchsafe integer."""
+    return bytes(
+        (
+            (value >> 21) & 0x7F,
+            (value >> 14) & 0x7F,
+            (value >> 7) & 0x7F,
+            value & 0x7F,
+        ),
     )
 
 
