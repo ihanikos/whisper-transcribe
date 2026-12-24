@@ -280,7 +280,12 @@ def _merge_json(
         (data for data in responses if (data["text"] or "").strip()),
         responses[0],
     )
-    for field in ("language", "detected_language", "language_probabilities"):
+    for field in (
+        "language",
+        "detected_language",
+        "detected_language_probability",
+        "language_probabilities",
+    ):
         if field in metadata:
             merged[field] = metadata[field]
         else:

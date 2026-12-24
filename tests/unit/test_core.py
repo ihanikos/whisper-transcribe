@@ -971,22 +971,24 @@ def test_merge_transcripts_verbose_json_uses_latest_absolute_chunk_end() -> None
     ]
 
 
-def test_merge_verbose_json_uses_metadata_from_first_chunk_with_text() -> None:
-    """Language metadata comes from the first chunk that contains speech."""
+def test_merge_verbose_json_uses_language_fields_from_first_chunk_with_text() -> None:
+    """All language fields come from the first chunk that contains speech."""
     empty = json.dumps(
         {
             "text": "",
-            "language": "fr",
-            "detected_language": "French",
-            "language_probabilities": {"fr": 0.98},
+            "language": "en",
+            "detected_language": "English",
+            "detected_language_probability": 0.31,
+            "language_probabilities": {"en": 0.31},
         },
     )
     spoken = json.dumps(
         {
-            "text": "hello",
-            "language": "en",
-            "detected_language": "English",
-            "language_probabilities": {"en": 0.97},
+            "text": "Hei.",
+            "language": "fi",
+            "detected_language": "Finnish",
+            "detected_language_probability": 0.98,
+            "language_probabilities": {"fi": 0.98},
         },
     )
 
@@ -994,30 +996,31 @@ def test_merge_verbose_json_uses_metadata_from_first_chunk_with_text() -> None:
         merge_transcripts([empty, spoken], [0.0, 300.0], "verbose_json"),
     )
 
-    assert merged["text"] == "hello"
-    assert merged["language"] == "en"
-    assert merged["detected_language"] == "English"
-    assert merged["language_probabilities"] == {"en": 0.97}
+    assert merged["text"] == "Hei."
+    assert merged["language"] == "fi"
+    assert merged["detected_language"] == "Finnish"
+    assert merged["detected_language_probability"] == 0.98
+    assert merged["language_probabilities"] == {"fi": 0.98}
 
 
-def test_merge_verbose_json_uses_first_chunk_metadata_when_all_chunks_are_empty() -> (
-    None
-):
-    """Language metadata falls back to the first chunk when no chunk has text."""
+def test_merge_verbose_json_falls_back_to_first_language_fields_if_all_empty() -> None:
+    """Language fields fall back to the first chunk when no chunk has text."""
     first = json.dumps(
         {
             "text": "",
-            "language": "fr",
-            "detected_language": "French",
-            "language_probabilities": {"fr": 0.98},
+            "language": "en",
+            "detected_language": "English",
+            "detected_language_probability": 0.31,
+            "language_probabilities": {"en": 0.31},
         },
     )
     second = json.dumps(
         {
             "text": "  ",
-            "language": "en",
-            "detected_language": "English",
-            "language_probabilities": {"en": 0.97},
+            "language": "fi",
+            "detected_language": "Finnish",
+            "detected_language_probability": 0.98,
+            "language_probabilities": {"fi": 0.98},
         },
     )
 
@@ -1025,9 +1028,10 @@ def test_merge_verbose_json_uses_first_chunk_metadata_when_all_chunks_are_empty(
         merge_transcripts([first, second], [0.0, 300.0], "verbose_json"),
     )
 
-    assert merged["language"] == "fr"
-    assert merged["detected_language"] == "French"
-    assert merged["language_probabilities"] == {"fr": 0.98}
+    assert merged["language"] == "en"
+    assert merged["detected_language"] == "English"
+    assert merged["detected_language_probability"] == 0.31
+    assert merged["language_probabilities"] == {"en": 0.31}
 
 
 def test_transcribe_directory_fails_when_no_mp3_packet_decodes(

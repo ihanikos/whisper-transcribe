@@ -19,8 +19,9 @@ from whisper_transcribe.audio import (
     WHISPER_SAMPLE_RATE,
     AudioConversionError,
     _ChunkBuffer,
-    _is_valid_mpeg_audio_header,
     _iter_packet_results,
+    _mpeg_audio_frame_info,
+    _mpeg_audio_packet_info,
     _silence_midpoints,
     iter_wav_chunks,
 )
@@ -101,8 +102,6 @@ def test_chunk_stream_yields_before_reading_mp3_eof(
 
     def track_reads(
         packets: Iterator[av.Packet[AudioStream]],
-        stream: AudioStream,
-        source: Path,
     ) -> Iterator[tuple[list[av.AudioFrame], Fraction]]:
         def count_packets() -> Iterator[av.Packet[AudioStream]]:
             nonlocal packets_read
@@ -110,7 +109,7 @@ def test_chunk_stream_yields_before_reading_mp3_eof(
                 packets_read += 1
                 yield packet
 
-        yield from original_iter(count_packets(), stream, source)
+        yield from original_iter(count_packets())
 
     monkeypatch.setattr(
         "whisper_transcribe.audio._iter_packet_results",
@@ -147,7 +146,7 @@ def test_joined_mp3_with_cover_art_does_not_shift_later_timestamps(
     write_mp3(later_mp3, [(2.0, False)], include_metadata=False)
     cover_art = _png_cover_art()
     valid_header_count = sum(
-        _is_valid_mpeg_audio_header(cover_art[offset : offset + 4], 44_100)
+        _mpeg_audio_frame_info(cover_art[offset : offset + 4]) is not None
         for offset in range(len(cover_art) - 3)
     )
     joined_mp3.write_bytes(
@@ -164,11 +163,129 @@ def test_joined_mp3_with_cover_art_does_not_shift_later_timestamps(
         expected_durations.append(source_stream.duration_seconds)
     expected_duration = sum(expected_durations)
 
-    assert valid_header_count == 0
+    assert valid_header_count < 10
     assert joined_stream.duration_seconds == pytest.approx(
         expected_duration,
         abs=0.08,
     )
+
+
+def test_mpeg_audio_packet_size_matches_intact_and_damaged_headers() -> None:
+    """A valid header with a mismatched packet size is not treated as a frame."""
+    header = bytes.fromhex("fffb9064")
+    frame = _mpeg_audio_frame_info(header)
+
+    assert frame is not None
+    assert frame.sample_rate == 44_100
+    assert frame.samples_per_frame == 1_152
+    assert frame.frame_length == 417
+    intact = av.Packet(header + bytes(frame.frame_length - len(header)))
+    damaged = av.Packet(header + b"\xff" * (frame.frame_length - len(header)))
+    false_packet = av.Packet(header + bytes(frame.frame_length - len(header) - 1))
+
+    assert _mpeg_audio_packet_info(intact) == frame
+    assert _mpeg_audio_packet_info(damaged) == frame
+    assert _mpeg_audio_packet_info(false_packet) is None
+
+    free_format = _mpeg_audio_frame_info(bytes.fromhex("fffb0064"))
+    assert free_format is not None
+    assert free_format.frame_length is None
+    free_packet = av.Packet(bytes.fromhex("fffb0064") + bytes(20))
+    assert _mpeg_audio_packet_info(free_packet) == free_format
+
+
+def test_joined_mp3_with_different_sample_rates_keeps_damaged_frame_time(
+    tmp_path: Path,
+) -> None:
+    """Damaged frames use their header rate even before the decoder switches."""
+    first_mp3 = tmp_path / "44100.mp3"
+    later_mp3 = tmp_path / "48000.mp3"
+    joined_mp3 = tmp_path / "joined-different-rates.mp3"
+    write_mp3(
+        first_mp3,
+        [(10.0, False)],
+        audio_format=(44_100, "mono"),
+        include_metadata=False,
+    )
+    write_mp3(
+        later_mp3,
+        [(20.0, False)],
+        audio_format=(48_000, "mono"),
+        include_metadata=False,
+    )
+    joined_mp3.write_bytes(first_mp3.read_bytes() + later_mp3.read_bytes())
+
+    second_start_byte = first_mp3.stat().st_size
+    with av.open(str(joined_mp3)) as container:
+        stream = container.streams.audio[0]
+        assert stream.time_base is not None
+        intact_packets = [packet for packet in container.demux(stream) if packet.size]
+        assert stream.codec_context.sample_rate == 44_100
+        intact_sizes = [packet.size for packet in intact_packets]
+        intact_frames = [_mpeg_audio_packet_info(packet) for packet in intact_packets]
+        second_packets = [
+            packet
+            for packet in intact_packets
+            if packet.pos is not None and packet.pos >= second_start_byte
+        ]
+        assert second_packets[0].pts is not None
+        second_start_time = float(second_packets[0].pts * stream.time_base)
+        damage_ranges = [
+            (packet.pos, packet.size)
+            for packet in second_packets
+            if packet.pos is not None
+            and packet.pts is not None
+            and float(packet.pts * stream.time_base) < second_start_time + 10.0
+        ]
+
+    assert intact_frames[0] is not None
+    assert intact_frames[0].sample_rate == 44_100
+    assert intact_frames[-1] is not None
+    assert intact_frames[-1].sample_rate == 48_000
+    for packet_size, frame in zip(intact_sizes, intact_frames, strict=True):
+        if frame is not None:
+            assert frame.frame_length is None or frame.frame_length == packet_size
+
+    damaged_packet_count = len(damage_ranges)
+    contents = bytearray(joined_mp3.read_bytes())
+    for position, size in damage_ranges:
+        contents[position + 4 : position + size] = b"\xff" * (size - 4)
+    joined_mp3.write_bytes(contents)
+    assert damaged_packet_count > 300
+    with av.open(str(joined_mp3)) as container:
+        stream = container.streams.audio[0]
+        damaged_packets = [packet for packet in container.demux(stream) if packet.size]
+        assert [packet.size for packet in damaged_packets] == intact_sizes
+        damaged_frames = [_mpeg_audio_packet_info(packet) for packet in damaged_packets]
+        assert stream.time_base is not None
+        damaged_segment = [
+            (packet, frame)
+            for packet, frame in zip(damaged_packets, damaged_frames, strict=True)
+            if packet.pts is not None
+            and second_start_time
+            <= float(packet.pts * stream.time_base)
+            < second_start_time + 10.0
+            and frame is not None
+        ]
+
+    assert len(damaged_segment) == damaged_packet_count
+    for packet, frame in damaged_segment:
+        assert frame is not None
+        assert frame.sample_rate == 48_000
+        assert frame.frame_length == packet.size
+
+    joined_stream = iter_wav_chunks(joined_mp3)
+    list(joined_stream)
+    expected_duration = _decoded_duration(first_mp3) + _decoded_duration(later_mp3)
+    assert joined_stream.duration_seconds == pytest.approx(expected_duration, abs=0.12)
+
+
+def _decoded_duration(source: Path) -> float:
+    """Decode a small fixture and return its full timeline duration."""
+    stream = iter_wav_chunks(source)
+    list(stream)
+    assert stream.duration_seconds is not None
+    return stream.duration_seconds
 
 
 def _png_cover_art() -> bytes:

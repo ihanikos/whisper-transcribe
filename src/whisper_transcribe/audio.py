@@ -6,7 +6,7 @@ import array
 import struct
 from collections import deque
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import av
 
@@ -37,10 +37,55 @@ MPEG_AUDIO_HEADER_SIZE = 4
 MPEG_AUDIO_SYNC_MASK = 0xFFE00000
 MPEG_AUDIO_RESERVED_BITRATE_INDEX = 0b1111
 MPEG_AUDIO_RESERVED_SAMPLE_RATE_INDEX = 0b11
+MPEG_AUDIO_VERSION_1 = 0b11
+_MPEG1_LAYER_III_BITRATES = (
+    None,
+    32_000,
+    40_000,
+    48_000,
+    56_000,
+    64_000,
+    80_000,
+    96_000,
+    112_000,
+    128_000,
+    160_000,
+    192_000,
+    224_000,
+    256_000,
+    320_000,
+    None,
+)
+_MPEG2_LAYER_III_BITRATES = (
+    None,
+    8_000,
+    16_000,
+    24_000,
+    32_000,
+    40_000,
+    48_000,
+    56_000,
+    64_000,
+    80_000,
+    96_000,
+    112_000,
+    128_000,
+    144_000,
+    160_000,
+    None,
+)
 
 
 class AudioConversionError(RuntimeError):
     """Raised when an audio file cannot be decoded or chunked."""
+
+
+class _MpegAudioFrameInfo(NamedTuple):
+    """Header-derived MP3 frame length and decoded sample timing."""
+
+    frame_length: int | None
+    samples_per_frame: int
+    sample_rate: int
 
 
 class _ChunkBuffer:
@@ -212,8 +257,9 @@ def _iter_wav_chunks(
     """Decode ``source`` once and yield absolute-start, in-memory WAV chunks.
 
     Decoded PCM stays in a bounded buffer while the MP3 demuxer and decoder
-    advance sequentially. Undecodable packets with a valid MPEG audio header
-    are represented by silence of their packet duration.
+    advance sequentially. Undecodable packets with a valid MPEG Layer III
+    header are represented by one frame of silence using the rate in the
+    header. Standard bitrate frame lengths must match the packet size.
     """
     try:
         with av.open(str(source)) as container:
@@ -228,7 +274,6 @@ def _iter_wav_chunks(
             yield from _iter_stream_chunks(
                 source,
                 container.demux(stream),
-                stream,
                 chunk_stream,
             )
 
@@ -240,14 +285,13 @@ def _iter_wav_chunks(
 def _iter_stream_chunks(
     source: Path,
     packets: Iterator[av.Packet[AudioStream]],
-    stream: AudioStream,
     chunk_stream: _AudioChunkStream,
 ) -> Iterator[tuple[float, bytes]]:
     """Resample decoded packet groups and emit their bounded WAV chunks."""
     chunk_buffer = _ChunkBuffer()
     resampler = _FrameResampler()
     saw_decoded_frame = False
-    for frames, gap_samples in _iter_packet_results(packets, stream, source):
+    for frames, gap_samples in _iter_packet_results(packets):
         if frames:
             saw_decoded_frame = True
         if gap_samples and saw_decoded_frame:
@@ -275,13 +319,11 @@ def _iter_stream_chunks(
 
 def _iter_packet_results(
     packets: Iterator[av.Packet[AudioStream]],
-    stream: AudioStream,
-    source: Path,
 ) -> Iterator[tuple[list[av.AudioFrame], Fraction]]:
     """Attach missing packet duration to the next valid decoded frames."""
     pending_gap_samples = Fraction(0)
     for packet in packets:
-        frames, gap_samples = _decode_packet(packet, stream, source)
+        frames, gap_samples = _decode_packet(packet)
         if gap_samples:
             pending_gap_samples += gap_samples
         elif frames:
@@ -293,46 +335,43 @@ def _iter_packet_results(
 
 def _decode_packet(
     packet: av.Packet[AudioStream],
-    stream: AudioStream,
-    source: Path,
 ) -> tuple[list[av.AudioFrame], Fraction]:
     """Decode one packet, returning its duration only for damaged MP3 frames."""
     try:
         return packet.decode(), Fraction(0)
-    except av.error.InvalidDataError as exc:
+    except av.error.InvalidDataError:
         if not packet.size:
             return [], Fraction(0)
-        if not _is_valid_mpeg_audio_header(
-            bytes(packet)[:4],
-            stream.codec_context.sample_rate,
-        ):
+        frame = _mpeg_audio_packet_info(packet)
+        if frame is None:
             return [], Fraction(0)
-        if packet.duration and packet.duration > 0:
-            time_base = packet.time_base or stream.time_base
-            if time_base is None:
-                msg = f"{source} reports no packet timebase"
-                raise AudioConversionError(msg) from exc
-            gap_samples = (
-                Fraction(packet.duration)
-                * Fraction(str(time_base))
-                * WHISPER_SAMPLE_RATE
-            )
-            return [], gap_samples
-        frame_size = stream.codec_context.frame_size
-        sample_rate = stream.codec_context.sample_rate
-        if frame_size <= 0 or sample_rate <= 0:
-            msg = f"cannot preserve the duration of an undecodable packet in {source}"
-            raise AudioConversionError(msg) from exc
-        return [], Fraction(frame_size * WHISPER_SAMPLE_RATE, sample_rate)
+        return [], Fraction(
+            frame.samples_per_frame * WHISPER_SAMPLE_RATE,
+            frame.sample_rate,
+        )
 
 
-def _is_valid_mpeg_audio_header(header: bytes, sample_rate: int) -> bool:
-    """Check an MPEG Layer III frame header against the stream sample rate."""
+def _mpeg_audio_packet_info(
+    packet: av.Packet[AudioStream],
+) -> _MpegAudioFrameInfo | None:
+    """Validate a packet against its MPEG Layer III frame header."""
+    frame = _mpeg_audio_frame_info(bytes(packet)[:MPEG_AUDIO_HEADER_SIZE])
+    if frame is None:
+        return None
+    # Free-format bitrate has no derivable frame length, so retain the header-only
+    # check.
+    if frame.frame_length is not None and packet.size != frame.frame_length:
+        return None
+    return frame
+
+
+def _mpeg_audio_frame_info(header: bytes) -> _MpegAudioFrameInfo | None:
+    """Read frame length and audio timing from an MPEG Layer III header."""
     if len(header) < MPEG_AUDIO_HEADER_SIZE:
-        return False
+        return None
     bits = int.from_bytes(header[:MPEG_AUDIO_HEADER_SIZE], "big")
     if bits & MPEG_AUDIO_SYNC_MASK != MPEG_AUDIO_SYNC_MASK:
-        return False
+        return None
 
     version = (bits >> 19) & 0b11
     layer = (bits >> 17) & 0b11
@@ -344,12 +383,26 @@ def _is_valid_mpeg_audio_header(header: bytes, sample_rate: int) -> bool:
         or bit_rate_index == MPEG_AUDIO_RESERVED_BITRATE_INDEX
         or sample_rate_index == MPEG_AUDIO_RESERVED_SAMPLE_RATE_INDEX
     ):
-        return False
+        return None
 
     base_rates = (44_100, 48_000, 32_000)
     version_divisors = {0b11: 1, 0b10: 2, 0b00: 4}
-    frame_rate = base_rates[sample_rate_index] // version_divisors[version]
-    return frame_rate == sample_rate
+    sample_rate = base_rates[sample_rate_index] // version_divisors[version]
+    samples_per_frame = 1_152 if version == MPEG_AUDIO_VERSION_1 else 576
+    if bit_rate_index == 0:
+        frame_length = None
+    else:
+        bitrate = (
+            _MPEG1_LAYER_III_BITRATES[bit_rate_index]
+            if version == MPEG_AUDIO_VERSION_1
+            else _MPEG2_LAYER_III_BITRATES[bit_rate_index]
+        )
+        if bitrate is None:
+            return None
+        coefficient = 144 if version == MPEG_AUDIO_VERSION_1 else 72
+        padding = (bits >> 9) & 1
+        frame_length = coefficient * bitrate // sample_rate + padding
+    return _MpegAudioFrameInfo(frame_length, samples_per_frame, sample_rate)
 
 
 def _append_gap(

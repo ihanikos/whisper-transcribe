@@ -87,6 +87,7 @@ def test_cli_transcribes_chunked_mp3_without_temporary_wav_files(
         "whisper_transcribe.logging_config.get_log_file_path",
         lambda: log_file,
     )
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
     sys.addaudithook(audit_open)
     try:
         code = main([str(recording_dir)])
