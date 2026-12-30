@@ -32,7 +32,8 @@ MIN_LANGUAGE_PROBABILITY = 0.95
 # One second of speech was enough to avoid a certain but wrong result.
 MIN_DETECTION_SECONDS = 1.0
 # Spread over the chunk, four windows gave the same language as all of them in
-# every measured recording, and still find speech after a long opening of music.
+# the English, German, and Finnish recordings. A less certain language can need
+# more. They still find speech after a long opening of music.
 MAX_DETECTION_WINDOWS = 4
 
 # Cue timestamps in vtt/srt: optional hours, minutes, seconds, ms.

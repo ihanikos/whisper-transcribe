@@ -31,10 +31,11 @@ file (`.vtt`, `.srt`, etc.) is written.
 independently and assumes English when no language is given. With the default
 `--language auto`, `core.py` asks the server to detect the language in up to four
 30-second windows spread over each chunk and uses the first result with a
-probability of at least 0.95. Windows shorter than one second are not sent. Music, silence, and noise score lower than speech. If no window is
-certain, the previous chunk's language is kept. An explicit `--language CODE` is
-checked against `LANGUAGES` in the CLI, because the server answers 200 with an
-unusable transcript for an unknown code.
+probability of at least 0.95. Windows shorter than one second are not sent.
+Music, silence, and noise score lower than speech. If no window is certain, the
+previous chunk's language is kept. An explicit `--language CODE` is checked
+against `LANGUAGES` in the CLI, because the server answers 200 with an unusable
+transcript for an unknown code.
 
 **Requests do not inherit fields.** The server keeps the fields of a failed
 request and applies them to the next request, from any client. `client.py`
