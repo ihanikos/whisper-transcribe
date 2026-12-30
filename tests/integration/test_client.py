@@ -45,6 +45,18 @@ def test_transcribe_sends_the_language_field() -> None:
     assert b'name="language"\r\n\r\nauto\r\n' in bodies[1]
 
 
+def test_transcribe_asks_for_no_context_between_decoding_steps() -> None:
+    """Text from earlier audio does not prompt the decoding of later audio."""
+    bodies: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.read())
+        return httpx.Response(200, text=CANNED_VTT)
+
+    _make_client(httpx.MockTransport(handler)).transcribe(FAKE_WAV)
+    assert b'name="max_context"\r\n\r\n0\r\n' in bodies[0]
+
+
 def test_detect_language_returns_the_most_probable_language() -> None:
     """Detection asks for no transcript and picks the highest probability."""
     bodies: list[bytes] = []

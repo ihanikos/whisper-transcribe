@@ -36,6 +36,11 @@ certain, the previous chunk's language is kept. An explicit `--language CODE` is
 checked against `LANGUAGES` in the CLI, because the server answers 200 with an
 unusable transcript for an unknown code.
 
+**Requests carry no text context.** `max_context=0` stops whisper.cpp from
+prompting each 30-second decoding step with the text before it. With context, the
+model got stuck repeating phrases and added text for the short tail before a
+chunk boundary.
+
 **Merged cue times stay inside their chunk.** The server can report an end
 beyond the audio it was sent, so times are capped at the next chunk's start.
 

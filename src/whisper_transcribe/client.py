@@ -76,6 +76,10 @@ class WhisperClient:
                 "response_format": response_format,
                 "temperature": str(temperature),
                 "language": language,
+                # Without this, each 30-second step is prompted with the text
+                # before it. That makes the model repeat itself, and invent
+                # text for the short tail at the end of the audio.
+                "max_context": "0",
             },
             filename=filename,
         )
