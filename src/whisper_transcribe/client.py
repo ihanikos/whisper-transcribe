@@ -30,6 +30,28 @@ LANGUAGES: tuple[str, ...] = tuple(
 )
 
 
+# The server keeps the fields of a failed request, from any client, and applies
+# them to the next one. Every request therefore sends each field that selects
+# which audio is decoded or what is returned. Decoder tuning (beam size,
+# thresholds, segment length, VAD) is left to the server's own configuration.
+_FIXED_FIELDS = {
+    "detect_language": "false",
+    "translate": "false",
+    "offset_t": "0",
+    "offset_n": "0",
+    "duration": "0",
+    "audio_ctx": "0",
+    "no_timestamps": "false",
+    "diarize": "false",
+    "tinydiarize": "false",
+    "no_language_probabilities": "false",
+    # Without this, each 30-second step is prompted with the text before it.
+    # That makes the model repeat itself, and invent text for the short tail at
+    # the end of the audio. It also makes the server ignore any prompt.
+    "max_context": "0",
+}
+
+
 class DetectedLanguage(NamedTuple):
     """The server's best language guess for a piece of audio."""
 
@@ -76,10 +98,6 @@ class WhisperClient:
                 "response_format": response_format,
                 "temperature": str(temperature),
                 "language": language,
-                # Without this, each 30-second step is prompted with the text
-                # before it. That makes the model repeat itself, and invent
-                # text for the short tail at the end of the audio.
-                "max_context": "0",
             },
             filename=filename,
         )
@@ -120,8 +138,9 @@ class WhisperClient:
         url = f"{self._server_url}/inference"
         response_format = data["response_format"]
         files = {"file": (filename, audio, "audio/wav")}
+        fields = {**_FIXED_FIELDS, **data}
         try:
-            response = self._client.post(url, files=files, data=data)
+            response = self._client.post(url, files=files, data=fields)
         except httpx.HTTPError as exc:
             msg = f"request to {url} failed: {exc}"
             raise TranscriptionError(msg) from exc

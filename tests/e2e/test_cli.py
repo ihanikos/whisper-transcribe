@@ -24,7 +24,7 @@ def _mock_server(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = request.read()
-        if b'name="detect_language"' in body:
+        if b'name="detect_language"\r\n\r\ntrue\r\n' in body:
             return httpx.Response(200, json={"language_probabilities": {"fi": 0.99}})
         _, _, language = body.partition(b'name="language"\r\n\r\n')
         requests.append(language.partition(b"\r\n")[0].decode())

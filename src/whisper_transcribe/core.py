@@ -29,6 +29,11 @@ log = structlog.get_logger()
 # silence, and noise as English, but with a lower probability than speech.
 DETECTION_WINDOW_SECONDS = 30.0
 MIN_LANGUAGE_PROBABILITY = 0.95
+# One second of speech was enough to avoid a certain but wrong result.
+MIN_DETECTION_SECONDS = 1.0
+# Spread over the chunk, four windows gave the same language as all of them in
+# every measured recording, and still find speech after a long opening of music.
+MAX_DETECTION_WINDOWS = 4
 
 # Cue timestamps in vtt/srt: optional hours, minutes, seconds, ms.
 _CLOCK_RE = re.compile(r"(?:(\d+):)?(\d+):(\d{2})([.,])(\d{3})")
@@ -164,9 +169,15 @@ def _detect_language(client: Transcriber, wav_bytes: bytes, *, fallback: str) ->
     Each request is decoded independently, so a chunk that opens with music or
     silence would otherwise be transcribed as English. ``fallback`` is used when
     no window is certain: the previous chunk's language, or the server's guess.
+    Audio too short for a detection window uses the fallback as well.
     """
     try:
-        for window in iter_wav_windows(wav_bytes, DETECTION_WINDOW_SECONDS):
+        for window in iter_wav_windows(
+            wav_bytes,
+            DETECTION_WINDOW_SECONDS,
+            min_seconds=MIN_DETECTION_SECONDS,
+            limit=MAX_DETECTION_WINDOWS,
+        ):
             detected = client.detect_language(window)
             if detected and detected.probability >= MIN_LANGUAGE_PROBABILITY:
                 log.debug("language_detected", language=detected.code)

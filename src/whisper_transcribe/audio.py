@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import math
 import struct
 from collections import deque
 from fractions import Fraction
@@ -29,6 +30,10 @@ MAX_CHUNK_SECONDS = CHUNK_SECONDS + 2 * CHUNK_TOLERANCE
 # ~ -36 dBFS) sustained for at least SILENCE_MIN_SECONDS.
 SILENCE_THRESHOLD = 512
 SILENCE_MIN_SECONDS = 0.3
+
+# whisper.cpp reads past its buffer at 200 samples or fewer, and language
+# detection fails at 40. It returns no text below 100 ms.
+MIN_CHUNK_SAMPLES = WHISPER_SAMPLE_RATE // 10
 
 # Canonical PCM WAV header length (RIFF + fmt + data chunk headers).
 WAV_HEADER_SIZE = 44
@@ -130,7 +135,7 @@ class _ChunkBuffer:
         """Yield the final partial chunk at true decoder EOF."""
         if self.pcm and any(is_decoded for _, is_decoded in self.spans):
             start = self.start_samples / WHISPER_SAMPLE_RATE
-            yield start, _wav_bytes(bytes(self.pcm))
+            yield start, _wav_bytes(bytes(self.pcm).ljust(MIN_CHUNK_SAMPLES * 2, b"\0"))
 
     def _emit_ready(self) -> Iterator[tuple[float, bytes]]:
         while len(self.pcm) > self.max_bytes:
@@ -475,10 +480,22 @@ def _silence_midpoints(pcm: bytes, window_start: float) -> list[float]:
     return midpoints
 
 
-def iter_wav_windows(wav_bytes: bytes, seconds: float) -> Iterator[bytes]:
-    """Split one of this module's WAV chunks into consecutive shorter WAVs."""
+def iter_wav_windows(
+    wav_bytes: bytes,
+    seconds: float,
+    *,
+    min_seconds: float,
+    limit: int,
+) -> Iterator[bytes]:
+    """Yield up to ``limit`` windows spread evenly over one of this module's WAVs.
+
+    The first window is always the start of the audio. A last window shorter than
+    ``min_seconds`` is left out.
+    """
     size = int(seconds * WHISPER_SAMPLE_RATE) * 2
-    for offset in range(WAV_HEADER_SIZE, len(wav_bytes), size):
+    end = len(wav_bytes) - int(min_seconds * WHISPER_SAMPLE_RATE) * 2
+    offsets = range(WAV_HEADER_SIZE, end + 1, size)
+    for offset in offsets[:: max(1, math.ceil(len(offsets) / limit))]:
         yield _wav_bytes(wav_bytes[offset : offset + size])
 
 
