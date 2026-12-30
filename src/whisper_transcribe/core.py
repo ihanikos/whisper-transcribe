@@ -14,13 +14,21 @@ import structlog
 from whisper_transcribe.audio import (
     AudioConversionError,
     iter_wav_chunks,
+    iter_wav_windows,
 )
-from whisper_transcribe.client import TranscriptionError
+from whisper_transcribe.client import AUTO_LANGUAGE, TranscriptionError
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from whisper_transcribe.client import DetectedLanguage
+
 log = structlog.get_logger()
+
+# whisper.cpp detects the language from 30 seconds of audio. It labels music,
+# silence, and noise as English, but with a lower probability than speech.
+DETECTION_WINDOW_SECONDS = 30.0
+MIN_LANGUAGE_PROBABILITY = 0.95
 
 # Cue timestamps in vtt/srt: optional hours, minutes, seconds, ms.
 _CLOCK_RE = re.compile(r"(?:(\d+):)?(\d+):(\d{2})([.,])(\d{3})")
@@ -41,8 +49,13 @@ class Transcriber(Protocol):
         *,
         response_format: str = ...,
         temperature: float = ...,
+        language: str = ...,
     ) -> str:
         """Return the transcript of ``audio`` in ``response_format``."""
+        ...
+
+    def detect_language(self, audio: bytes) -> DetectedLanguage | None:
+        """Return the likeliest language at the start of ``audio``, if known."""
         ...
 
 
@@ -66,6 +79,7 @@ class TranscribeOptions:
 
     response_format: str = "vtt"
     temperature: float = 0.0
+    language: str = AUTO_LANGUAGE
     recursive: bool = False
     overwrite: bool = False
 
@@ -112,13 +126,17 @@ def transcribe_file(
     log.info("chunking", file=str(mp3_path))
     parts: list[str] = []
     starts: list[float] = []
+    language = options.language
     chunks = iter_wav_chunks(mp3_path)
     for start, wav_bytes in chunks:
+        if options.language == AUTO_LANGUAGE:
+            language = _detect_language(client, wav_bytes, fallback=language)
         parts.append(
             client.transcribe(
                 wav_bytes,
                 response_format=options.response_format,
                 temperature=options.temperature,
+                language=language,
             ),
         )
         starts.append(start)
@@ -138,6 +156,24 @@ def transcribe_file(
         raise TranscriptionError(msg) from exc
     output.write_bytes(transcript_bytes)
     return FileResult(mp3_path, output, "written")
+
+
+def _detect_language(client: Transcriber, wav_bytes: bytes, *, fallback: str) -> str:
+    """Return the first confidently detected language in a chunk.
+
+    Each request is decoded independently, so a chunk that opens with music or
+    silence would otherwise be transcribed as English. ``fallback`` is used when
+    no window is certain: the previous chunk's language, or the server's guess.
+    """
+    try:
+        for window in iter_wav_windows(wav_bytes, DETECTION_WINDOW_SECONDS):
+            detected = client.detect_language(window)
+            if detected and detected.probability >= MIN_LANGUAGE_PROBABILITY:
+                log.debug("language_detected", language=detected.code)
+                return detected.code
+    except TranscriptionError as exc:
+        log.warning("language_detection_failed", error=str(exc), language=fallback)
+    return fallback
 
 
 def merge_transcripts(

@@ -10,7 +10,12 @@ import structlog
 from rich.console import Console
 from rich.table import Table
 
-from whisper_transcribe.client import DEFAULT_SERVER_URL, WhisperClient
+from whisper_transcribe.client import (
+    AUTO_LANGUAGE,
+    DEFAULT_SERVER_URL,
+    LANGUAGES,
+    WhisperClient,
+)
 from whisper_transcribe.core import (
     SUPPORTED_FORMATS,
     FileResult,
@@ -68,6 +73,15 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="sampling temperature (default: 0.0)",
+    )
+    parser.add_argument(
+        "-l",
+        "--language",
+        type=str.lower,
+        choices=(AUTO_LANGUAGE, *LANGUAGES),
+        default=AUTO_LANGUAGE,
+        metavar="CODE",
+        help="spoken language code, such as en or fi (default: auto-detect)",
     )
     parser.add_argument(
         "--overwrite",
@@ -130,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     options = TranscribeOptions(
         response_format=args.response_format,
         temperature=args.temperature,
+        language=args.language,
         recursive=args.recursive,
         overwrite=args.overwrite,
     )

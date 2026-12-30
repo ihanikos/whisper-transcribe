@@ -5,7 +5,11 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from whisper_transcribe.client import TranscriptionError, WhisperClient
+from whisper_transcribe.client import (
+    DetectedLanguage,
+    TranscriptionError,
+    WhisperClient,
+)
 
 CANNED_VTT = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello world.\n"
 FAKE_WAV = b"RIFF\x00\x00\x00\x00WAVEdata\x00\x00\x00\x00"
@@ -24,6 +28,57 @@ def test_transcribe_returns_server_body() -> None:
     client = _make_client(httpx.MockTransport(handler))
     result = client.transcribe(FAKE_WAV)
     assert result == CANNED_VTT
+
+
+def test_transcribe_sends_the_language_field() -> None:
+    """The chosen language is part of the multipart request."""
+    bodies: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.read())
+        return httpx.Response(200, text=CANNED_VTT)
+
+    client = _make_client(httpx.MockTransport(handler))
+    client.transcribe(FAKE_WAV, language="fi")
+    client.transcribe(FAKE_WAV)
+    assert b'name="language"\r\n\r\nfi\r\n' in bodies[0]
+    assert b'name="language"\r\n\r\nauto\r\n' in bodies[1]
+
+
+def test_detect_language_returns_the_most_probable_language() -> None:
+    """Detection asks for no transcript and picks the highest probability."""
+    bodies: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.read())
+        return httpx.Response(
+            200,
+            json={"text": "", "language_probabilities": {"en": 0.02, "fi": 0.97}},
+        )
+
+    client = _make_client(httpx.MockTransport(handler))
+    assert client.detect_language(FAKE_WAV) == DetectedLanguage("fi", 0.97)
+    assert b'name="detect_language"\r\n\r\ntrue\r\n' in bodies[0]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"text": ""}',
+        '{"text": "", "language_probabilities": {}}',
+        '{"text": "", "language_probabilities": {"fi": null}}',
+        "[]",
+        "not json",
+    ],
+)
+def test_detect_language_returns_none_without_probabilities(body: str) -> None:
+    """A response without usable probabilities means no detected language."""
+
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        return httpx.Response(200, text=body)
+
+    client = _make_client(httpx.MockTransport(handler))
+    assert client.detect_language(FAKE_WAV) is None
 
 
 def test_transcribe_raises_on_non_200() -> None:

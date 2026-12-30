@@ -27,6 +27,18 @@ reported by JSON output.
 WAV headers and payloads exist only in memory, and only the transcript output
 file (`.vtt`, `.srt`, etc.) is written.
 
+**Every chunk is sent with a language.** whisper.cpp treats each request
+independently and assumes English when no language is given. With the default
+`--language auto`, `core.py` asks the server to detect the language in 30-second
+windows of each chunk and uses the first result with a probability of at least
+0.95. Music, silence, and noise score lower than speech. If no window is
+certain, the previous chunk's language is kept. An explicit `--language CODE` is
+checked against `LANGUAGES` in the CLI, because the server answers 200 with an
+unusable transcript for an unknown code.
+
+**Merged cue times stay inside their chunk.** The server can report an end
+beyond the audio it was sent, so times are capped at the next chunk's start.
+
 ## Execution logs
 
 The CLI writes structured JSON Lines logs to the per-user log directory chosen

@@ -475,6 +475,13 @@ def _silence_midpoints(pcm: bytes, window_start: float) -> list[float]:
     return midpoints
 
 
+def iter_wav_windows(wav_bytes: bytes, seconds: float) -> Iterator[bytes]:
+    """Split one of this module's WAV chunks into consecutive shorter WAVs."""
+    size = int(seconds * WHISPER_SAMPLE_RATE) * 2
+    for offset in range(WAV_HEADER_SIZE, len(wav_bytes), size):
+        yield _wav_bytes(wav_bytes[offset : offset + size])
+
+
 def _wav_bytes(pcm: bytes) -> bytes:
     """Wrap raw s16 mono 16 kHz PCM in a canonical WAV byte string."""
     header = struct.pack(

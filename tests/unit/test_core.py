@@ -18,7 +18,7 @@ from whisper_transcribe.audio import (
     WHISPER_SAMPLE_RATE,
     AudioConversionError,
 )
-from whisper_transcribe.client import TranscriptionError
+from whisper_transcribe.client import DetectedLanguage, TranscriptionError
 from whisper_transcribe.core import (
     FileResult,
     TranscribeOptions,
@@ -37,7 +37,40 @@ CANNED_VTT = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello world.\n"
 CHUNK_VTT = "WEBVTT\n\n00:00:10.000 --> 00:00:11.000\nchunk text.\n"
 
 
-class FakeClient:
+class NoDetectionClient:
+    """Base for stub transcribers that never recognize a language."""
+
+    def detect_language(self, audio: bytes) -> DetectedLanguage | None:  # noqa: ARG002
+        """Report no detected language."""
+        return None
+
+
+class LanguageClient(NoDetectionClient):
+    """Replay detection results in order and record each requested language."""
+
+    def __init__(self, detections: list[DetectedLanguage | None]) -> None:
+        """Store the detection results for successive 30-second windows."""
+        self.detections = iter(detections)
+        self.languages: list[str] = []
+
+    def detect_language(self, audio: bytes) -> DetectedLanguage | None:  # noqa: ARG002
+        """Return the next detection result."""
+        return next(self.detections)
+
+    def transcribe(
+        self,
+        audio: bytes,  # noqa: ARG002
+        *,
+        response_format: str = "vtt",  # noqa: ARG002
+        temperature: float = 0.0,  # noqa: ARG002
+        language: str = "auto",
+    ) -> str:
+        """Record the requested language and return the canned VTT string."""
+        self.languages.append(language)
+        return CANNED_VTT
+
+
+class FakeClient(NoDetectionClient):
     """Stub transcriber that returns a canned VTT string."""
 
     def __init__(self) -> None:
@@ -50,6 +83,7 @@ class FakeClient:
         *,
         response_format: str = "vtt",  # noqa: ARG002
         temperature: float = 0.0,  # noqa: ARG002
+        language: str = "auto",  # noqa: ARG002
     ) -> str:
         """Return the canned VTT string."""
         self.calls += 1
@@ -70,6 +104,7 @@ class CapturingClient(FakeClient):
         *,
         response_format: str = "vtt",
         temperature: float = 0.0,
+        language: str = "auto",
     ) -> str:
         """Capture the submitted WAV and return the canned response."""
         self.audio.append(audio)
@@ -77,10 +112,11 @@ class CapturingClient(FakeClient):
             audio,
             response_format=response_format,
             temperature=temperature,
+            language=language,
         )
 
 
-class ChunkVTTClient:
+class ChunkVTTClient(NoDetectionClient):
     """Stub transcriber that returns the same chunk-relative VTT per call."""
 
     def __init__(self, *, calls: int | None = None) -> None:
@@ -94,6 +130,7 @@ class ChunkVTTClient:
         *,
         response_format: str = "vtt",  # noqa: ARG002
         temperature: float = 0.0,  # noqa: ARG002
+        language: str = "auto",  # noqa: ARG002
     ) -> str:
         """Return CHUNK_VTT, or raise once the call budget is spent."""
         self.calls += 1
@@ -103,7 +140,7 @@ class ChunkVTTClient:
         return CHUNK_VTT
 
 
-class FailingClient:
+class FailingClient(NoDetectionClient):
     """Stub transcriber that always raises TranscriptionError."""
 
     def transcribe(
@@ -112,6 +149,7 @@ class FailingClient:
         *,
         response_format: str = "vtt",  # noqa: ARG002
         temperature: float = 0.0,  # noqa: ARG002
+        language: str = "auto",  # noqa: ARG002
     ) -> str:
         """Raise TranscriptionError on every call."""
         msg = "server unreachable"
@@ -135,7 +173,7 @@ class FakeChunkStream:
         return iter(self.chunks)
 
 
-class FixedResponseClient:
+class FixedResponseClient(NoDetectionClient):
     """Return a response body unchanged for every request."""
 
     def __init__(self, response: str) -> None:
@@ -149,6 +187,7 @@ class FixedResponseClient:
         *,
         response_format: str = "vtt",  # noqa: ARG002
         temperature: float = 0.0,  # noqa: ARG002
+        language: str = "auto",  # noqa: ARG002
     ) -> str:
         """Return the configured response and count the request."""
         self.calls += 1
@@ -536,7 +575,7 @@ def test_transcribe_file_rejects_unencodable_merged_text_before_writing(
         ),
     )
 
-    class SurrogateClient:
+    class SurrogateClient(NoDetectionClient):
         def __init__(self) -> None:
             self.responses = [json.dumps({"text": "a\ud83d b"}), '{"text":"later"}']
 
@@ -546,6 +585,7 @@ def test_transcribe_file_rejects_unencodable_merged_text_before_writing(
             *,
             response_format: str = "json",  # noqa: ARG002
             temperature: float = 0.0,  # noqa: ARG002
+            language: str = "auto",  # noqa: ARG002
         ) -> str:
             return self.responses.pop(0)
 
@@ -582,7 +622,7 @@ def test_transcribe_directory_continues_after_invalid_json_shape(
     (tmp_path / "a.mp3").touch()
     (tmp_path / "b.mp3").touch()
 
-    class SequencedClient:
+    class SequencedClient(NoDetectionClient):
         def __init__(self) -> None:
             self.responses = [
                 '{"text":"bad","segments":5}',
@@ -595,6 +635,7 @@ def test_transcribe_directory_continues_after_invalid_json_shape(
             *,
             response_format: str = "verbose_json",  # noqa: ARG002
             temperature: float = 0.0,  # noqa: ARG002
+            language: str = "auto",  # noqa: ARG002
         ) -> str:
             return self.responses.pop(0)
 
@@ -785,6 +826,94 @@ def test_transcribe_file_merges_chunks_with_shifted_timestamps(
         "00:00:10.000 --> 00:00:11.000\nchunk text.\n\n"
         "00:05:10.000 --> 00:05:11.000\nchunk text.\n"
     )
+
+
+WINDOW_BYTES = 30 * WHISPER_SAMPLE_RATE * 2
+
+
+def _transcribe_with_language(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    client: LanguageClient,
+    chunk_windows: list[int],
+    language: str = "auto",
+) -> None:
+    """Transcribe stub chunks that each hold a number of detection windows."""
+    chunks = [
+        (index * 300.0, bytes(WAV_HEADER_SIZE + windows * WINDOW_BYTES))
+        for index, windows in enumerate(chunk_windows)
+    ]
+    monkeypatch.setattr(
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: FakeChunkStream(chunks, 600.0),
+    )
+    mp3 = tmp_path / "speech.mp3"
+    mp3.touch()
+    transcribe_file(mp3, client, TranscribeOptions(language=language))
+
+
+def test_transcribe_file_sends_the_language_detected_in_each_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A recording that changes language is transcribed in each language."""
+    client = LanguageClient([DetectedLanguage("fi", 0.99), DetectedLanguage("de", 1.0)])
+    _transcribe_with_language(monkeypatch, tmp_path, client, [3, 3])
+    assert client.languages == ["fi", "de"]
+
+
+def test_language_detection_looks_past_a_non_speech_opening(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Music labelled English with low probability does not set the language."""
+    client = LanguageClient(
+        [DetectedLanguage("en", 0.91), None, DetectedLanguage("fi", 0.99)],
+    )
+    _transcribe_with_language(monkeypatch, tmp_path, client, [3])
+    assert client.languages == ["fi"]
+
+
+def test_chunk_without_a_certain_language_keeps_the_previous_one(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The server guesses only until a language has been recognized."""
+    unsure = DetectedLanguage("en", 0.5)
+    client = LanguageClient([unsure, DetectedLanguage("fi", 0.99), unsure])
+    _transcribe_with_language(monkeypatch, tmp_path, client, [1, 1, 1])
+    assert client.languages == ["auto", "fi", "fi"]
+
+
+def test_explicit_language_is_sent_without_detection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A chosen language applies to every chunk with no detection requests."""
+    client = LanguageClient([])
+    _transcribe_with_language(monkeypatch, tmp_path, client, [1, 1], language="fi")
+    assert client.languages == ["fi", "fi"]
+
+
+def test_transcription_continues_when_language_detection_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A server that cannot detect languages still transcribes the audio."""
+
+    class DetectionFailsClient(LanguageClient):
+        def detect_language(self, audio: bytes) -> DetectedLanguage | None:  # noqa: ARG002
+            msg = "detection unavailable"
+            raise TranscriptionError(msg)
+
+    client = DetectionFailsClient([])
+    with structlog.testing.capture_logs() as logs:
+        monkeypatch.setattr("whisper_transcribe.core.log", structlog.get_logger())
+        _transcribe_with_language(monkeypatch, tmp_path, client, [1])
+    assert client.languages == ["auto"]
+    assert [log["event"] for log in logs if log["log_level"] == "warning"] == [
+        "language_detection_failed",
+    ]
 
 
 def test_transcribe_file_failure_mid_chunks_leaves_no_output(
@@ -1125,7 +1254,7 @@ def test_transcribe_directory_records_malformed_json_response(
         ),
     )
 
-    class MalformedJSONClient:
+    class MalformedJSONClient(NoDetectionClient):
         def __init__(self) -> None:
             self.calls = 0
 
@@ -1135,6 +1264,7 @@ def test_transcribe_directory_records_malformed_json_response(
             *,
             response_format: str = "json",  # noqa: ARG002
             temperature: float = 0.0,  # noqa: ARG002
+            language: str = "auto",  # noqa: ARG002
         ) -> str:
             self.calls += 1
             return '{"text":"first"}' if self.calls == 1 else "not json"

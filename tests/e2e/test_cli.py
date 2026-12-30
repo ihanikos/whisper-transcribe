@@ -19,11 +19,15 @@ CANNED_VTT = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello world.\n"
 
 @pytest.fixture()
 def _mock_server(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Stub the HTTP transport so CLI tests do not need a live whisper server."""
+    """Stub the HTTP transport and record the language of each transcription."""
     requests: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request.method)
+        body = request.read()
+        if b'name="detect_language"' in body:
+            return httpx.Response(200, json={"language_probabilities": {"fi": 0.99}})
+        _, _, language = body.partition(b'name="language"\r\n\r\n')
+        requests.append(language.partition(b"\r\n")[0].decode())
         return httpx.Response(200, text=CANNED_VTT)
 
     # capture the real class before patching to avoid infinite recursion
@@ -44,6 +48,35 @@ def test_cli_transcribes_mp3_and_exits_zero(
     code = main([str(tmp_path)])
     assert code == EXIT_OK
     assert (tmp_path / "audio.vtt").read_text() == CANNED_VTT
+
+
+@pytest.mark.parametrize(
+    ("arguments", "language"),
+    [([], "fi"), (["--language", "de"], "de"), (["-l", "DE"], "de")],
+)
+def test_cli_transcribes_in_the_chosen_or_detected_language(
+    tmp_path: Path,
+    _mock_server: list[str],
+    arguments: list[str],
+    language: str,
+) -> None:
+    """The default detects the language; --language overrides it."""
+    write_mp3(tmp_path / "audio.mp3", [(1.0, False)])
+    assert main([str(tmp_path), *arguments]) == EXIT_OK
+    assert _mock_server == [language]
+
+
+def test_cli_reports_an_unknown_language_before_transcribing(
+    tmp_path: Path,
+    _mock_server: list[str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An unknown code is a usage error, because the server would accept it."""
+    with pytest.raises(SystemExit) as error:
+        main([str(tmp_path), "--language", "xx"])
+    assert error.value.code == EXIT_BAD_USAGE
+    assert "'xx'" in capsys.readouterr().err
+    assert _mock_server == []
 
 
 def test_cli_transcribes_chunked_mp3_without_temporary_wav_files(
