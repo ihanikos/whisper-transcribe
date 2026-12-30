@@ -179,14 +179,20 @@ def merge_transcripts(
 
 
 def _merge_cues(parts: list[str], starts: list[float], *, vtt: bool) -> str:
-    """Shift, strip headers from, and join vtt/srt cue blocks."""
+    """Shift, strip headers from, and join vtt/srt cue blocks.
+
+    Cue times are capped at the next chunk's start, because the server can
+    report an end beyond the audio it was sent.
+    """
     blocks: list[str] = []
-    for part, start in zip(parts, starts, strict=True):
+    for part, start, limit in zip(parts, starts, _chunk_limits(starts), strict=True):
         lines = part.splitlines()
         if vtt:
             lines = _drop_vtt_header(lines)
         lines = [
-            _shift_clock_line(line, start) if _is_timing_line(line, vtt=vtt) else line
+            _shift_clock_line(line, start, limit)
+            if _is_timing_line(line, vtt=vtt)
+            else line
             for line in lines
         ]
         block = "\n".join(lines).strip()
@@ -198,6 +204,11 @@ def _merge_cues(parts: list[str], starts: list[float], *, vtt: bool) -> str:
         return "WEBVTT\n\n" if vtt else ""
     body = "\n\n".join(blocks) + "\n"
     return f"WEBVTT\n\n{body}" if vtt else body
+
+
+def _chunk_limits(starts: list[float]) -> list[float]:
+    """Return the latest time allowed in each chunk: the next chunk's start."""
+    return [*starts[1:], math.inf]
 
 
 def _drop_vtt_header(lines: list[str]) -> list[str]:
@@ -235,14 +246,15 @@ def _renumber_srt(blocks: list[str]) -> list[str]:
     return renumbered
 
 
-def _shift_clock_line(line: str, offset: float) -> str:
-    """Shift every clock timestamp on a cue timing line by ``offset`` seconds."""
+def _shift_clock_line(line: str, offset: float, limit: float) -> str:
+    """Shift each clock time on a cue timing line by ``offset``, up to ``limit``."""
 
     def replace(match: re.Match[str]) -> str:
         seconds = _clock_to_seconds(
             f"{match.group(1) or 0}:{match.group(2)}:{match.group(3)}.{match.group(5)}",
         )
-        return _seconds_to_clock(seconds + offset).replace(".", match.group(4))
+        shifted = min(seconds + offset, limit)
+        return _seconds_to_clock(shifted).replace(".", match.group(4))
 
     return _CLOCK_RE.sub(replace, line)
 
@@ -270,9 +282,9 @@ def _merge_json(
 ) -> str:
     """Merge json / verbose_json chunk responses into one object.
 
-    Shifts segment and word times, combines text, uses the latest absolute
-    chunk end unless the decoder's full duration is available, and resequences
-    segment IDs.
+    Shifts segment and word times, caps them at the next chunk's start, combines
+    text, uses the latest absolute chunk end unless the decoder's full duration is
+    available, and resequences segment IDs.
     """
     responses = [_parse_json_response(part) for part in parts]
     merged = dict(responses[0])
@@ -293,12 +305,13 @@ def _merge_json(
     segments: list[Any] = []
     texts: list[str] = []
     chunk_ends: list[float] = []
-    for data, start in zip(responses, starts, strict=True):
+    limits = _chunk_limits(starts)
+    for data, start, limit in zip(responses, starts, limits, strict=True):
         texts.append(data["text"] or "")
         if isinstance(data.get("duration"), (int, float)):
             chunk_ends.append(start + float(data["duration"]))
         for segment in data.get("segments") or []:
-            shifted = _shift_segment(segment, start)
+            shifted = _shift_segment(segment, start, limit)
             if "id" in shifted:
                 shifted["id"] = len(segments)
             segments.append(shifted)
@@ -391,12 +404,16 @@ def _validate_json_number(value: object, field: str) -> None:
         raise TranscriptionError(msg)
 
 
-def _shift_segment(segment: dict[str, Any], start: float) -> dict[str, Any]:
-    """Copy a validated json segment and its word times, shifted by ``start``."""
+def _shift_segment(
+    segment: dict[str, Any],
+    start: float,
+    limit: float,
+) -> dict[str, Any]:
+    """Copy a validated json segment, shifting times by ``start`` up to ``limit``."""
     shifted = dict(segment)
     for key in ("start", "end"):
         if key in shifted:
-            shifted[key] = float(shifted[key]) + start
+            shifted[key] = min(float(shifted[key]) + start, limit)
     words = shifted.get("words")
     if isinstance(words, list):
         shifted_words = []
@@ -407,7 +424,7 @@ def _shift_segment(segment: dict[str, Any], start: float) -> dict[str, Any]:
             shifted_word = {
                 **word,
                 **{
-                    key: float(word[key]) + start
+                    key: min(float(word[key]) + start, limit)
                     for key in ("start", "end")
                     if key in word
                 },

@@ -908,6 +908,67 @@ def test_merge_transcripts_srt_shifts_and_renumbers() -> None:
     )
 
 
+def test_merged_vtt_cues_end_by_the_next_chunk_start() -> None:
+    """Cue times past a chunk's audio stop where the next chunk begins."""
+    first = (
+        "WEBVTT\n\n00:04:58.000 --> 00:05:29.000\nlast words\n\n"
+        "00:05:01.000 --> 00:05:02.000\nlate cue\n"
+    )
+    second = "WEBVTT\n\n00:00:00.000 --> 00:00:31.000\nnext words\n"
+    merged = merge_transcripts([first, second], [0.0, 300.13], "vtt")
+    assert merged == (
+        "WEBVTT\n\n"
+        "00:04:58.000 --> 00:05:00.130\nlast words\n\n"
+        "00:05:00.130 --> 00:05:00.130\nlate cue\n\n"
+        "00:05:00.130 --> 00:05:31.130\nnext words\n"
+    )
+
+
+def test_merged_srt_cues_end_by_the_next_chunk_start() -> None:
+    """SRT cues stop at the chunk boundary and keep the comma separator."""
+    first = "1\n00:04:58,000 --> 00:05:29,000\nlast words\n"
+    second = "1\n00:00:00,000 --> 00:00:01,000\nnext words\n"
+    merged = merge_transcripts([first, second], [0.0, 300.13], "srt")
+    assert merged == (
+        "1\n00:04:58,000 --> 00:05:00,130\nlast words\n\n"
+        "2\n00:05:00,130 --> 00:05:01,130\nnext words\n"
+    )
+
+
+def test_merged_verbose_json_times_end_by_the_next_chunk_start() -> None:
+    """Segments and words stop at the chunk boundary, never before their start."""
+    first = json.dumps(
+        {
+            "text": "last late",
+            "segments": [
+                {
+                    "start": 298.0,
+                    "end": 329.0,
+                    "words": [
+                        {"word": "last", "start": 298.0, "end": 301.0},
+                        {"word": "late", "start": 302.0, "end": 303.0},
+                    ],
+                },
+            ],
+        },
+    )
+    second = json.dumps({"text": "next", "segments": [{"start": 0.0, "end": 31.0}]})
+    merged = json.loads(
+        merge_transcripts([first, second], [0.0, 300.0], "verbose_json"),
+    )
+    assert merged["segments"] == [
+        {
+            "start": 298.0,
+            "end": 300.0,
+            "words": [
+                {"word": "last", "start": 298.0, "end": 300.0},
+                {"word": "late", "start": 300.0, "end": 300.0},
+            ],
+        },
+        {"start": 300.0, "end": 331.0},
+    ]
+
+
 def test_merge_transcripts_text_joins_lines() -> None:
     """Text chunks are joined with newlines."""
     merged = merge_transcripts(["first", "second"], [0.0, 300.0], "text")
