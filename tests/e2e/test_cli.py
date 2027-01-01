@@ -156,6 +156,22 @@ def test_cli_exits_one_when_a_file_fails(
     assert code == EXIT_FAILURES
 
 
+def test_cli_summary_shows_file_names_and_errors_literally(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Square brackets in names and server errors are text, not markup."""
+    write_mp3(tmp_path / "a[b].mp3", [(1.0, False)])
+    error = httpx.Response(500, text="[/oops]")
+    client = httpx.Client(transport=httpx.MockTransport(lambda _request: error))
+    monkeypatch.setattr("whisper_transcribe.client.httpx.Client", lambda **_kw: client)
+    assert main([str(tmp_path)]) == EXIT_FAILURES
+    summary = capsys.readouterr().out
+    assert "a[b].mp3" in summary
+    assert "[/oops]" in summary
+
+
 def test_cli_skips_existing_transcripts_by_default(
     tmp_path: Path,
     _mock_server: list[str],

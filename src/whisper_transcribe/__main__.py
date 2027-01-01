@@ -8,6 +8,7 @@ from pathlib import Path
 
 import structlog
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from whisper_transcribe.client import (
@@ -107,9 +108,9 @@ def _render_summary(results: list[FileResult]) -> None:
     for result in results:
         detail = result.detail or str(result.output)
         table.add_row(
-            result.source.name,
+            escape(result.source.name),
             f"[{status_style[result.status]}]{result.status}[/]",
-            detail,
+            escape(detail),
         )
     console.print(table)
     tally = dict.fromkeys(status_style, 0)

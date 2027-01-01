@@ -157,6 +157,9 @@ def transcribe_file(
     if not parts:
         msg = f"{mp3_path} contains no decodable audio"
         raise AudioConversionError(msg)
+    if chunks.duration_seconds is not None:
+        # The last chunk can be padded beyond the end of the recording.
+        ends[-1] = min(ends[-1], chunks.duration_seconds)
     transcript = merge_transcripts(
         parts,
         starts,
@@ -537,17 +540,17 @@ def _shift_segment(
     if words is None:
         return shifted
     start, end = times
-    offset += start - _json_times(segment, offset)[0]
+    word_offset = offset + (start - _json_times(segment, offset)[0])
     shifted["words"] = []
     for word in words:
-        word_start, word_end = _json_times(word, offset)
+        word_start, word_end = _json_times(word, word_offset)
         word_start = min(max(word_start, start), end)
         # The server sends some words that end before they start.
         word_end = min(max(word_end, word_start), end)
         shifted_word = _replace_json_times(word, (word_start, word_end))
         if word.get("t_dtw", -1) >= 0:
-            dtw_seconds = min(word["t_dtw"] / 100 + offset, limit)
-            shifted_word["t_dtw"] = round(dtw_seconds * 100)
+            dtw_seconds = word["t_dtw"] / 100 + word_offset
+            shifted_word["t_dtw"] = round(min(max(dtw_seconds, offset), limit) * 100)
         shifted["words"].append(shifted_word)
     return shifted
 
@@ -577,7 +580,9 @@ def transcribe_directory(
         started = time.monotonic()
         try:
             result = transcribe_file(mp3_path, client, options)
-        except (AudioConversionError, TranscriptionError) as exc:
+        except Exception as exc:
+            # An odd server response or file can raise anything. The traceback is
+            # logged, so a programming error stays visible.
             elapsed = round(time.monotonic() - started, 2)
             log.exception(
                 "transcription_failed",
@@ -586,7 +591,10 @@ def transcribe_directory(
                 elapsed_seconds=elapsed,
             )
             output = transcript_path(mp3_path, options.response_format)
-            result = FileResult(mp3_path, output, "failed", str(exc))
+            detail = str(exc)
+            if not isinstance(exc, (AudioConversionError, TranscriptionError)):
+                detail = f"unexpected {type(exc).__name__}: {exc}"
+            result = FileResult(mp3_path, output, "failed", detail)
         else:
             elapsed = round(time.monotonic() - started, 2)
             log.info(

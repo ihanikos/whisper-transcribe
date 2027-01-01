@@ -79,6 +79,7 @@ def test_detect_language_returns_the_most_probable_language() -> None:
         '{"text": ""}',
         '{"text": "", "language_probabilities": {}}',
         '{"text": "", "language_probabilities": {"fi": null}}',
+        '{"text": "", "language_probabilities": [3, 5]}',
         '{"text": "", "language_probabilities": {"fi": 1' + "0" * 400 + "}}",
         "[]",
         "not json",

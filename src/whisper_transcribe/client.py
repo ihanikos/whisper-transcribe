@@ -122,8 +122,8 @@ class WhisperClient:
         )
         try:
             probabilities = json.loads(body)["language_probabilities"]
-            code = max(probabilities, key=probabilities.__getitem__)
-            return DetectedLanguage(code, float(probabilities[code]))
+            code, probability = max(probabilities.items(), key=lambda item: item[1])
+            return DetectedLanguage(code, float(probability))
         except (
             ValueError,
             TypeError,

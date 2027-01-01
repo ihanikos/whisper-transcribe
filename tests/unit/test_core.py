@@ -14,6 +14,7 @@ import structlog.testing
 from tests.mp3gen import corrupt_mp3_packets, write_mp3
 from whisper_transcribe.audio import (
     MAX_CHUNK_SECONDS,
+    MIN_CHUNK_SAMPLES,
     WAV_HEADER_SIZE,
     WHISPER_SAMPLE_RATE,
     AudioConversionError,
@@ -650,6 +651,54 @@ def test_transcribe_directory_continues_after_invalid_json_shape(
     assert json.loads((tmp_path / "b.json").read_text())["text"] == "good"
 
 
+@pytest.mark.parametrize(
+    ("response_format", "response"),
+    [
+        ("vtt", f"WEBVTT\n\n{'9' * 5_000}:00:00.000 --> 00:00:01.000\nwords\n"),
+        ("srt", f"1\n{'9' * 400}:00:00,000 --> 00:00:01,000\nwords\n"),
+    ],
+)
+def test_transcribe_directory_continues_after_an_unexpected_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    response_format: str,
+    response: str,
+) -> None:
+    """A response that no check expects fails its file and logs the traceback."""
+    monkeypatch.setattr(
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: FakeChunkStream([(300.0, bytes(WINDOW_BYTES))], 600.0),
+    )
+    (tmp_path / "a.mp3").touch()
+    (tmp_path / "b.mp3").touch()
+    with structlog.testing.capture_logs() as logs:
+        monkeypatch.setattr("whisper_transcribe.core.log", structlog.get_logger())
+        results = transcribe_directory(
+            tmp_path,
+            FixedResponseClient(response),
+            TranscribeOptions(response_format=response_format),
+        )
+    assert [result.status for result in results] == ["failed", "failed"]
+    assert all(result.detail.startswith("unexpected ") for result in results)
+    failures = [entry for entry in logs if entry["event"] == "transcription_failed"]
+    assert [entry["exc_info"] for entry in failures] == [True, True]
+
+
+def test_transcribe_directory_stops_on_keyboard_interrupt(
+    _short_file: None,
+    tmp_path: Path,
+) -> None:
+    """Ctrl-C ends the batch instead of failing one file."""
+
+    class InterruptedClient(NoDetectionClient):
+        def transcribe(self, audio: bytes, **_options: object) -> str:  # noqa: ARG002
+            raise KeyboardInterrupt
+
+    (tmp_path / "a.mp3").touch()
+    with pytest.raises(KeyboardInterrupt):
+        transcribe_directory(tmp_path, InterruptedClient(), TranscribeOptions())
+
+
 def test_merge_json_treats_null_text_as_empty() -> None:
     """A null response text contributes no literal None to merged JSON."""
     single = merge_transcripts(['{"text":null}'], [0.0], "json")
@@ -1037,6 +1086,42 @@ def test_merge_transcripts_srt_shifts_and_renumbers() -> None:
     )
 
 
+def test_transcribe_file_ends_cues_with_the_recording_when_it_is_padded(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Silence added to a very short last chunk is not part of the recording."""
+    chunks = [
+        (0.0, bytes(WAV_HEADER_SIZE + 10 * WINDOW_BYTES)),
+        (300.0, bytes(WAV_HEADER_SIZE + MIN_CHUNK_SAMPLES * 2)),
+    ]
+    monkeypatch.setattr(
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: FakeChunkStream(chunks, 300.02),
+    )
+    client = FixedResponseClient(_speech([("words", 0.0, 0.1)], "vtt"))
+    result = transcribe_file(tmp_path / "a.mp3", client, TranscribeOptions())
+    assert result.output.read_text() == _speech(
+        [("words", 0.0, 0.1), ("words", 300.0, 300.02)],
+        "vtt",
+    )
+
+
+def test_transcribe_file_reports_the_unpadded_duration(tmp_path: Path) -> None:
+    """A recording under 100 ms keeps its own length in verbose_json."""
+    mp3 = tmp_path / "a.mp3"
+    duration = write_mp3(mp3, [(0.02, False)])
+    client = FixedResponseClient(
+        json.dumps(
+            {"text": "a", "duration": 0.1, "segments": [{"start": 0.0, "end": 0.1}]},
+        ),
+    )
+    options = TranscribeOptions(response_format="verbose_json")
+    merged = json.loads(transcribe_file(mp3, client, options).output.read_text())
+    assert merged["duration"] == pytest.approx(duration, abs=0.001)
+    assert merged["segments"] == [{"start": 0.0, "end": merged["duration"]}]
+
+
 LATE_SPEECH = [
     ("last words", 298.0, 329.0),
     ("late words", 331.0, 332.0),
@@ -1256,6 +1341,18 @@ def test_merged_words_stay_in_order_inside_their_segment(
         pytest.approx(pair) for pair in expected
     ]
     assert {w["t_dtw"] for w in shifted["words"]} == {90_000}
+
+
+def test_merged_dtw_times_stay_inside_their_chunk() -> None:
+    """A segment start beyond any real time does not break its words."""
+    words = [{"word": "w", "start": 3.0, "t_dtw": 0}]
+    segment = {"start": 1e308, "end": 3.0, "words": words}
+    response = json.dumps({"text": "w", "segments": [segment]})
+    merged = json.loads(
+        merge_transcripts([response], [300.0], "verbose_json", ends=[600.0]),
+    )
+    (word,) = merged["segments"][0]["words"]
+    assert 30_000 <= word["t_dtw"] <= 60_000
 
 
 def test_merged_words_without_times_stay_without_times() -> None:
