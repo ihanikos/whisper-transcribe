@@ -386,7 +386,7 @@ def test_transcribe_file_shifts_single_chunk_after_initial_gap(
     """A lone response starting after a skipped gap gets absolute timestamps."""
     monkeypatch.setattr(
         "whisper_transcribe.core.iter_wav_chunks",
-        lambda _p: FakeChunkStream([(300.0, b"\x00" * 46)], 600.0),
+        lambda _p: FakeChunkStream([(300.0, bytes(10 * WINDOW_BYTES))], 600.0),
     )
     mp3 = tmp_path / "initial-gap.mp3"
     mp3.touch()
@@ -811,7 +811,7 @@ def test_transcribe_file_merges_chunks_with_shifted_timestamps(
     monkeypatch.setattr(
         "whisper_transcribe.core.iter_wav_chunks",
         lambda _p: FakeChunkStream(
-            [(0.0, b"\x00" * 46), (300.0, b"\x00" * 46)],
+            [(0.0, bytes(10 * WINDOW_BYTES)), (300.0, bytes(10 * WINDOW_BYTES))],
             600.0,
         ),
     )
@@ -1037,65 +1037,121 @@ def test_merge_transcripts_srt_shifts_and_renumbers() -> None:
     )
 
 
-def test_merged_vtt_cues_end_by_the_next_chunk_start() -> None:
-    """Cue times past a chunk's audio stop where the next chunk begins."""
-    first = (
-        "WEBVTT\n\n00:04:58.000 --> 00:05:29.000\nlast words\n\n"
-        "00:05:01.000 --> 00:05:02.000\nlate cue\n"
-    )
-    second = "WEBVTT\n\n00:00:00.000 --> 00:00:31.000\nnext words\n"
-    merged = merge_transcripts([first, second], [0.0, 300.13], "vtt")
-    assert merged == (
-        "WEBVTT\n\n"
-        "00:04:58.000 --> 00:05:00.130\nlast words\n\n"
-        "00:05:00.130 --> 00:05:00.130\nlate cue\n\n"
-        "00:05:00.130 --> 00:05:31.130\nnext words\n"
-    )
+LATE_SPEECH = [
+    ("last words", 298.0, 329.0),
+    ("late words", 331.0, 332.0),
+    ("later words", 332.0, 333.0),
+]
+FITTED_SPEECH = [
+    ("last words", 298.0, 298.13),
+    ("late words", 298.13, 299.13),
+    ("later words", 299.13, 300.13),
+    ("next words", 300.13, 300.5),
+]
 
 
-def test_merged_srt_cues_end_by_the_next_chunk_start() -> None:
-    """SRT cues stop at the chunk boundary and keep the comma separator."""
-    first = "1\n00:04:58,000 --> 00:05:29,000\nlast words\n"
-    second = "1\n00:00:00,000 --> 00:00:01,000\nnext words\n"
-    merged = merge_transcripts([first, second], [0.0, 300.13], "srt")
-    assert merged == (
-        "1\n00:04:58,000 --> 00:05:00,130\nlast words\n\n"
-        "2\n00:05:00,130 --> 00:05:01,130\nnext words\n"
-    )
+def _clock(seconds: float, separator: str) -> str:
+    minutes, rest = divmod(seconds, 60)
+    return f"00:{int(minutes):02d}:{rest:06.3f}".replace(".", separator)
 
 
-def test_merged_verbose_json_times_end_by_the_next_chunk_start() -> None:
-    """Segments and words stop at the chunk boundary, never before their start."""
-    first = json.dumps(
-        {
-            "text": "last late",
-            "segments": [
-                {
-                    "start": 298.0,
-                    "end": 329.0,
-                    "words": [
-                        {"word": "last", "start": 298.0, "end": 301.0},
-                        {"word": "late", "start": 302.0, "end": 303.0},
-                    ],
-                },
-            ],
-        },
-    )
-    second = json.dumps({"text": "next", "segments": [{"start": 0.0, "end": 31.0}]})
-    merged = json.loads(
-        merge_transcripts([first, second], [0.0, 300.0], "verbose_json"),
-    )
-    assert merged["segments"] == [
-        {
-            "start": 298.0,
-            "end": 300.0,
-            "words": [
-                {"word": "last", "start": 298.0, "end": 300.0},
-                {"word": "late", "start": 300.0, "end": 300.0},
-            ],
-        },
-        {"start": 300.0, "end": 331.0},
+def _speech(cues: list[tuple[str, float, float]], response_format: str) -> str:
+    """Render cues as the server does."""
+    if response_format == "verbose_json":
+        segments = [
+            {
+                "text": text,
+                "start": start,
+                "end": end,
+                "words": [{"word": text, "start": start, "end": end}],
+            }
+            for text, start, end in cues
+        ]
+        return json.dumps({"text": " ".join(c[0] for c in cues), "segments": segments})
+    separator = "," if response_format == "srt" else "."
+    blocks = [
+        (f"{number}\n" if response_format == "srt" else "")
+        + f"{_clock(start, separator)} --> {_clock(end, separator)}\n{text}\n"
+        for number, (text, start, end) in enumerate(cues, 1)
     ]
+    header = "WEBVTT\n\n" if response_format == "vtt" else ""
+    return header + "\n".join(blocks)
+
+
+@pytest.mark.parametrize("response_format", ["vtt", "srt"])
+def test_merged_cues_keep_all_words_within_their_chunk(response_format: str) -> None:
+    """Cues beyond a chunk's audio are shown in order just before its end."""
+    merged = merge_transcripts(
+        [
+            _speech(LATE_SPEECH, response_format),
+            _speech([("next words", 0.0, 31.0)], response_format),
+        ],
+        [0.0, 300.13],
+        response_format,
+        ends=[300.13, 300.5],
+    )
+    assert merged == _speech(FITTED_SPEECH, response_format)
+
+
+def test_merged_segments_keep_all_words_within_their_chunk() -> None:
+    """verbose_json segments get the cue times, and words stay inside them."""
+    merged = json.loads(
+        merge_transcripts(
+            [
+                _speech(LATE_SPEECH, "verbose_json"),
+                _speech([("next words", 0.0, 31.0)], "verbose_json"),
+            ],
+            [0.0, 300.13],
+            "verbose_json",
+            ends=[300.13, 300.5],
+        ),
+    )
+    segments = merged["segments"]
+    assert [s["text"] for s in segments] == [cue[0] for cue in FITTED_SPEECH]
+    assert [(s["start"], s["end"]) for s in segments] == [
+        pytest.approx(cue[1:]) for cue in FITTED_SPEECH
+    ]
+    for segment in segments:
+        (word,) = segment["words"]
+        assert segment["start"] <= word["start"] <= word["end"] <= segment["end"]
+
+
+def test_merged_cue_within_a_millisecond_of_the_chunk_end_stays_visible() -> None:
+    """A cue has a duration after its times are rounded for the output."""
+    merged = merge_transcripts(
+        [_speech([("words", 10.0, 11.0)], "vtt"), _speech([], "vtt")],
+        [0.0, 10.0003],
+        "vtt",
+    )
+    assert merged == _speech([("words", 9.0, 10.0)], "vtt")
+
+
+def test_merged_cue_keeps_its_settings_when_its_end_is_capped() -> None:
+    """Only the two times on a cue timing line change."""
+    response = "WEBVTT\n\n00:01.000 --> 00:09.000 align:start\nwords\n"
+    merged = merge_transcripts([response, response], [0.0, 5.0], "vtt", ends=[3.0, 9.0])
+    assert merged == (
+        "WEBVTT\n\n00:00:01.000 --> 00:00:03.000 align:start\nwords\n\n"
+        "00:00:06.000 --> 00:00:09.000 align:start\nwords\n"
+    )
+
+
+def test_transcribe_file_ends_cues_with_the_audio_of_each_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Cues do not run into a skipped gap or past the end of the recording."""
+    audio = bytes(WAV_HEADER_SIZE + WINDOW_BYTES)
+    monkeypatch.setattr(
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: FakeChunkStream([(0.0, audio), (600.0, audio)], 630.0),
+    )
+    client = FixedResponseClient(_speech([("words", 28.0, 58.0)], "vtt"))
+    result = transcribe_file(tmp_path / "a.mp3", client, TranscribeOptions())
+    assert result.output.read_text() == _speech(
+        [("words", 28.0, 30.0), ("words", 628.0, 630.0)],
+        "vtt",
+    )
 
 
 def test_merge_transcripts_text_joins_lines() -> None:

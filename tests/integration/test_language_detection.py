@@ -58,6 +58,20 @@ def test_language_is_found_after_a_music_opening(
     assert _languages(server) == ["fi"]
 
 
+@pytest.mark.parametrize("seconds", [40, 130, 250, 290, 330, 355])
+def test_language_is_found_in_the_last_part_of_a_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    seconds: int,
+) -> None:
+    """The last detection window ends with the chunk, whatever its length."""
+    server = FakeServer(PROBABILITIES)
+    chunk = wav((seconds - 30, MUSIC), (30, FINNISH))
+    _transcribe(monkeypatch, tmp_path, server, chunk)
+    assert _languages(server) == ["fi"]
+    assert len(server.detections) <= 4
+
+
 def test_each_chunk_is_transcribed_in_its_own_language(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -112,15 +126,15 @@ def test_uncertain_chunk_costs_at_most_four_detections(
 
 @pytest.mark.parametrize(
     ("tail_seconds", "windows"),
-    [(1 / WHISPER_SAMPLE_RATE, [30.0]), (0.99, [30.0]), (1.0, [30.0, 1.0])],
+    [(1 / WHISPER_SAMPLE_RATE, [30.0]), (0.99, [30.0]), (1.0, [30.0, 30.0])],
 )
-def test_detection_windows_last_at_least_one_second(
+def test_detection_ignores_a_remainder_under_one_second(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     tail_seconds: float,
     windows: list[float],
 ) -> None:
-    """The remainder of a chunk is sent for detection only when long enough."""
+    """A longer remainder is covered by a full window at the end of the chunk."""
     server = FakeServer(PROBABILITIES)
     _transcribe(monkeypatch, tmp_path, server, wav((30 + tail_seconds, MUSIC)))
     assert server.detected_seconds == windows

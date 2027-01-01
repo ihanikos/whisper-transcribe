@@ -124,7 +124,14 @@ class WhisperClient:
             probabilities = json.loads(body)["language_probabilities"]
             code = max(probabilities, key=probabilities.__getitem__)
             return DetectedLanguage(code, float(probabilities[code]))
-        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        except (
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            OverflowError,
+            RecursionError,
+        ):
             return None
 
     def _post_audio(

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import array
-import math
 import struct
 from collections import deque
 from fractions import Fraction
@@ -489,14 +488,22 @@ def iter_wav_windows(
 ) -> Iterator[bytes]:
     """Yield up to ``limit`` windows spread evenly over one of this module's WAVs.
 
-    The first window is always the start of the audio. A last window shorter than
-    ``min_seconds`` is left out.
+    The first window starts with the audio and the last one ends with it. A
+    remainder shorter than ``min_seconds`` adds no window.
     """
-    size = int(seconds * WHISPER_SAMPLE_RATE) * 2
-    end = len(wav_bytes) - int(min_seconds * WHISPER_SAMPLE_RATE) * 2
-    offsets = range(WAV_HEADER_SIZE, end + 1, size)
-    for offset in offsets[:: max(1, math.ceil(len(offsets) / limit))]:
-        yield _wav_bytes(wav_bytes[offset : offset + size])
+    pcm = memoryview(wav_bytes)[WAV_HEADER_SIZE:]
+    samples = len(pcm) // 2
+    size = int(seconds * WHISPER_SAMPLE_RATE)
+    min_samples = int(min_seconds * WHISPER_SAMPLE_RATE)
+    count = min(limit, len(range(0, samples - min_samples + 1, size)))
+    for index in range(count):
+        start = max(0, samples - size) * index // max(1, count - 1)
+        yield _wav_bytes(bytes(pcm[start * 2 : (start + size) * 2]))
+
+
+def wav_seconds(wav_bytes: bytes) -> float:
+    """Return the length of one of this module's WAVs."""
+    return (len(wav_bytes) - WAV_HEADER_SIZE) / 2 / WHISPER_SAMPLE_RATE
 
 
 def _wav_bytes(pcm: bytes) -> bytes:

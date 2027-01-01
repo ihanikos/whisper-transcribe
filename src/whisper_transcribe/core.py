@@ -15,6 +15,7 @@ from whisper_transcribe.audio import (
     AudioConversionError,
     iter_wav_chunks,
     iter_wav_windows,
+    wav_seconds,
 )
 from whisper_transcribe.client import AUTO_LANGUAGE, TranscriptionError
 
@@ -35,6 +36,10 @@ MIN_DETECTION_SECONDS = 1.0
 # the English, German, and Finnish recordings. A less certain language can need
 # more. They still find speech after a long opening of music.
 MAX_DETECTION_WINDOWS = 4
+
+# Time given to a cue that the server placed entirely after its chunk's audio.
+# Its words can be real, and players do not show a cue without a duration.
+LATE_CUE_SECONDS = 1.0
 
 # Cue timestamps in vtt/srt: optional hours, minutes, seconds, ms.
 _CLOCK_RE = re.compile(r"(?:(\d+):)?(\d+):(\d{2})([.,])(\d{3})")
@@ -132,6 +137,7 @@ def transcribe_file(
     log.info("chunking", file=str(mp3_path))
     parts: list[str] = []
     starts: list[float] = []
+    ends: list[float] = []
     language = options.language
     chunks = iter_wav_chunks(mp3_path)
     for start, wav_bytes in chunks:
@@ -146,6 +152,7 @@ def transcribe_file(
             ),
         )
         starts.append(start)
+        ends.append(start + wav_seconds(wav_bytes))
     if not parts:
         msg = f"{mp3_path} contains no decodable audio"
         raise AudioConversionError(msg)
@@ -153,6 +160,7 @@ def transcribe_file(
         parts,
         starts,
         options.response_format,
+        ends=ends,
         duration_seconds=chunks.duration_seconds,
     )
     try:
@@ -193,14 +201,18 @@ def merge_transcripts(
     starts: list[float],
     response_format: str,
     *,
+    ends: list[float] | None = None,
     duration_seconds: float | None = None,
 ) -> str:
     """Merge per-chunk server responses into one transcript.
 
     Timestamps in each part are shifted forward by the chunk's start offset
-    so they point at file-absolute positions. A response starting at zero is
-    returned verbatim when its format and duration need no adjustment.
+    so they point at file-absolute positions, and kept before the chunk's end.
+    Without ``ends``, each chunk lasts until the next one starts. A single
+    response starting at zero is returned verbatim when its format and duration
+    need no adjustment.
     """
+    limits = [*starts[1:], math.inf] if ends is None else ends
     if len(parts) == 1 and starts[0] == 0 and parts[0].strip():
         if response_format in ("json", "verbose_json"):
             response = _parse_json_response(parts[0])
@@ -219,30 +231,30 @@ def merge_transcripts(
         else:
             return parts[0]
     if response_format in ("vtt", "srt"):
-        return _merge_cues(parts, starts, vtt=response_format == "vtt")
+        return _merge_cues(parts, starts, limits, vtt=response_format == "vtt")
     if response_format == "text":
         text_parts = [part.strip() for part in parts if part.strip()]
         return "\n".join(text_parts) + ("\n" if text_parts else "")
-    return _merge_json(parts, starts, duration_seconds=duration_seconds)
+    return _merge_json(parts, starts, limits, duration_seconds=duration_seconds)
 
 
-def _merge_cues(parts: list[str], starts: list[float], *, vtt: bool) -> str:
-    """Shift, strip headers from, and join vtt/srt cue blocks.
-
-    Cue times are capped at the next chunk's start, because the server can
-    report an end beyond the audio it was sent.
-    """
+def _merge_cues(
+    parts: list[str],
+    starts: list[float],
+    limits: list[float],
+    *,
+    vtt: bool,
+) -> str:
+    """Shift, strip headers from, and join vtt/srt cue blocks."""
     blocks: list[str] = []
-    for part, start, limit in zip(parts, starts, _chunk_limits(starts), strict=True):
+    for part, start, limit in zip(parts, starts, limits, strict=True):
         lines = part.splitlines()
         if vtt:
             lines = _drop_vtt_header(lines)
-        lines = [
-            _shift_clock_line(line, start, limit)
-            if _is_timing_line(line, vtt=vtt)
-            else line
-            for line in lines
-        ]
+        cues = [i for i, line in enumerate(lines) if _is_timing_line(line, vtt=vtt)]
+        times = [_cue_times(lines[i]) for i in cues]
+        for i, fitted in zip(cues, _fit_times(times, start, limit), strict=True):
+            lines[i] = _replace_cue_times(lines[i], fitted)
         block = "\n".join(lines).strip()
         if block:
             blocks.append(block)
@@ -254,9 +266,26 @@ def _merge_cues(parts: list[str], starts: list[float], *, vtt: bool) -> str:
     return f"WEBVTT\n\n{body}" if vtt else body
 
 
-def _chunk_limits(starts: list[float]) -> list[float]:
-    """Return the latest time allowed in each chunk: the next chunk's start."""
-    return [*starts[1:], math.inf]
+def _fit_times(
+    times: list[tuple[float, float]],
+    offset: float,
+    limit: float,
+) -> list[tuple[float, float]]:
+    """Shift a chunk's (start, end) times by ``offset`` and end them by ``limit``.
+
+    The server can report times beyond the audio it was sent. A cue that lies
+    there entirely moves to just before ``limit``, and earlier cues make room.
+    """
+    fitted: list[tuple[float, float]] = []
+    for relative_start, relative_end in reversed(times):
+        start = relative_start + offset
+        end = min(relative_end + offset, limit)
+        # Compare as written: vtt and srt times have whole milliseconds.
+        if round(start, 3) >= round(limit, 3):
+            start, end = max(offset, limit - LATE_CUE_SECONDS), limit
+            limit = start
+        fitted.append((start, end))
+    return fitted[::-1]
 
 
 def _drop_vtt_header(lines: list[str]) -> list[str]:
@@ -294,17 +323,22 @@ def _renumber_srt(blocks: list[str]) -> list[str]:
     return renumbered
 
 
-def _shift_clock_line(line: str, offset: float, limit: float) -> str:
-    """Shift each clock time on a cue timing line by ``offset``, up to ``limit``."""
+def _cue_times(line: str) -> tuple[float, float]:
+    """Return the start and end seconds on a cue timing line."""
+    start, end = (
+        _clock_to_seconds(f"{hours or 0}:{minutes}:{seconds}.{millis}")
+        for hours, minutes, seconds, _, millis in _CLOCK_RE.findall(line)
+    )
+    return start, end
 
-    def replace(match: re.Match[str]) -> str:
-        seconds = _clock_to_seconds(
-            f"{match.group(1) or 0}:{match.group(2)}:{match.group(3)}.{match.group(5)}",
-        )
-        shifted = min(seconds + offset, limit)
-        return _seconds_to_clock(shifted).replace(".", match.group(4))
 
-    return _CLOCK_RE.sub(replace, line)
+def _replace_cue_times(line: str, times: tuple[float, float]) -> str:
+    """Write new times on a cue timing line, keeping its separator and settings."""
+    values = iter(times)
+    return _CLOCK_RE.sub(
+        lambda match: _seconds_to_clock(next(values)).replace(".", match.group(4)),
+        line,
+    )
 
 
 def _clock_to_seconds(clock: str) -> float:
@@ -325,12 +359,13 @@ def _seconds_to_clock(total: float) -> str:
 def _merge_json(
     parts: list[str],
     starts: list[float],
+    limits: list[float],
     *,
     duration_seconds: float | None = None,
 ) -> str:
     """Merge json / verbose_json chunk responses into one object.
 
-    Shifts segment and word times, caps them at the next chunk's start, combines
+    Shifts segment and word times and keeps them before the chunk's end, combines
     text, uses the latest absolute chunk end unless the decoder's full duration is
     available, and resequences segment IDs.
     """
@@ -353,13 +388,14 @@ def _merge_json(
     segments: list[Any] = []
     texts: list[str] = []
     chunk_ends: list[float] = []
-    limits = _chunk_limits(starts)
     for data, start, limit in zip(responses, starts, limits, strict=True):
         texts.append(data["text"] or "")
         if isinstance(data.get("duration"), (int, float)):
             chunk_ends.append(start + float(data["duration"]))
-        for segment in data.get("segments") or []:
-            shifted = _shift_segment(segment, start, limit)
+        chunk_segments = data.get("segments") or []
+        times = _fit_times([_segment_times(s) for s in chunk_segments], start, limit)
+        for segment, fitted in zip(chunk_segments, times, strict=True):
+            shifted = _shift_segment(segment, fitted, start, limit)
             if "id" in shifted:
                 shifted["id"] = len(segments)
             segments.append(shifted)
@@ -452,16 +488,28 @@ def _validate_json_number(value: object, field: str) -> None:
         raise TranscriptionError(msg)
 
 
+def _segment_times(segment: dict[str, Any]) -> tuple[float, float]:
+    """Return a validated segment's start and end, which the server may omit."""
+    start = float(segment.get("start", 0.0))
+    return start, float(segment.get("end", start))
+
+
 def _shift_segment(
     segment: dict[str, Any],
+    times: tuple[float, float],
     start: float,
     limit: float,
 ) -> dict[str, Any]:
-    """Copy a validated json segment, shifting times by ``start`` up to ``limit``."""
+    """Copy a validated json segment with new ``times``, shifting words by ``start``.
+
+    Words end by ``limit``, and by the segment's end when that was moved earlier.
+    """
     shifted = dict(segment)
-    for key in ("start", "end"):
+    for key, value in zip(("start", "end"), times, strict=True):
         if key in shifted:
-            shifted[key] = min(float(shifted[key]) + start, limit)
+            shifted[key] = value
+    if times[1] < _segment_times(segment)[1] + start:
+        limit = times[1]
     words = shifted.get("words")
     if isinstance(words, list):
         shifted_words = []
