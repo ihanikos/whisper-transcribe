@@ -5,7 +5,8 @@ from __future__ import annotations
 import gc
 import json
 import struct
-from typing import TYPE_CHECKING, Self
+from pathlib import Path
+from typing import IO, TYPE_CHECKING, Any, Self
 
 import av
 import pytest
@@ -32,7 +33,6 @@ from whisper_transcribe.core import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
 
 CANNED_VTT = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello world.\n"
 CHUNK_VTT = "WEBVTT\n\n00:00:10.000 --> 00:00:11.000\nchunk text.\n"
@@ -852,6 +852,91 @@ def test_transcribe_file_overwrites_when_flag_set(
     assert vtt.read_text() == CANNED_VTT
 
 
+@pytest.mark.parametrize("error", [OSError(28, "No space left"), KeyboardInterrupt()])
+def test_old_transcript_survives_a_failed_write(
+    monkeypatch: pytest.MonkeyPatch,
+    _short_file: None,
+    tmp_path: Path,
+    error: BaseException,
+) -> None:
+    """A write that does not finish leaves the folder as it was."""
+    vtt = tmp_path / "audio.vtt"
+    vtt.write_text("old")
+    real_open = Path.open
+
+    def open_full_disk(path: Path, mode: str, buffering: int = -1) -> IO[Any]:
+        file = real_open(path, mode, buffering)
+        if path.suffix == ".tmp":
+            file.write(b"WEB")
+            file.close()
+            raise error
+        return file
+
+    monkeypatch.setattr(Path, "open", open_full_disk)
+    expected = KeyboardInterrupt if isinstance(error, KeyboardInterrupt) else OSError
+    options = TranscribeOptions(overwrite=True)
+    with pytest.raises((expected, TranscriptionError)) as raised:
+        transcribe_file(tmp_path / "audio.mp3", FakeClient(), options)
+    if isinstance(error, OSError):
+        assert str(raised.value) == f"cannot write {vtt}: No space left"
+    assert list(tmp_path.iterdir()) == [vtt]
+    assert vtt.read_bytes() == b"old"
+
+
+def test_overwrite_keeps_file_mode_and_symlink(
+    _short_file: None,
+    tmp_path: Path,
+) -> None:
+    """Replacing a transcript changes only its content."""
+    target = tmp_path / "elsewhere" / "target.vtt"
+    target.parent.mkdir()
+    target.write_text("old")
+    target.chmod(0o640)
+    link = tmp_path / "audio.vtt"
+    link.symlink_to(target)
+    options = TranscribeOptions(overwrite=True)
+    transcribe_file(tmp_path / "audio.mp3", FakeClient(), options)
+    assert link.is_symlink()
+    assert target.read_text() == CANNED_VTT
+    assert target.stat().st_mode & 0o777 == 0o640
+    assert list(target.parent.iterdir()) == [target]
+
+
+def test_new_transcript_gets_the_default_file_mode(
+    _short_file: None,
+    tmp_path: Path,
+) -> None:
+    """A new transcript has the same permissions as any new file."""
+    transcribe_file(tmp_path / "audio.mp3", FakeClient(), TranscribeOptions())
+    normal = tmp_path / "normal"
+    normal.touch()
+    assert (tmp_path / "audio.vtt").stat().st_mode == normal.stat().st_mode
+
+
+@pytest.mark.parametrize("protected", ["audio.vtt", "."])
+def test_write_protected_output_is_reported_and_kept(
+    _short_file: None,
+    tmp_path: Path,
+    protected: str,
+) -> None:
+    """A read-only transcript or folder fails the file with a clear message."""
+    vtt = tmp_path / "audio.vtt"
+    vtt.write_text("old")
+    path = tmp_path / protected
+    mode = path.stat().st_mode
+    path.chmod(mode & ~0o222)
+    options = TranscribeOptions(overwrite=True)
+    try:
+        with pytest.raises(
+            TranscriptionError, match=r"cannot write .*audio\.vtt: Perm"
+        ):
+            transcribe_file(tmp_path / "audio.mp3", FakeClient(), options)
+    finally:
+        path.chmod(mode)
+    assert list(tmp_path.iterdir()) == [vtt]
+    assert vtt.read_text() == "old"
+
+
 def test_transcribe_file_merges_chunks_with_shifted_timestamps(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1040,8 +1125,10 @@ def test_transcribe_directory_continues_after_failure(
     (tmp_path / "a.mp3").touch()
     (tmp_path / "b.mp3").touch()
     results = transcribe_directory(tmp_path, FailingClient(), TranscribeOptions())
-    assert len(results) == 2
-    assert all(r.status == "failed" for r in results)
+    assert [(r.status, r.detail) for r in results] == [
+        ("failed", "server unreachable"),
+        ("failed", "server unreachable"),
+    ]
 
 
 def test_transcribe_directory_logs_batch_events(
@@ -1105,6 +1192,21 @@ def test_transcribe_file_ends_cues_with_the_recording_when_it_is_padded(
         [("words", 0.0, 0.1), ("words", 300.0, 300.02)],
         "vtt",
     )
+
+
+def test_transcribe_file_ends_cues_before_a_trailing_gap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The last audio sent limits its cues, not the later end of the recording."""
+    audio = bytes(WAV_HEADER_SIZE + WINDOW_BYTES)
+    monkeypatch.setattr(
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: FakeChunkStream([(300.0, audio)], 900.0),
+    )
+    client = FixedResponseClient(_speech([("words", 28.0, 58.0)], "vtt"))
+    result = transcribe_file(tmp_path / "a.mp3", client, TranscribeOptions())
+    assert result.output.read_text() == _speech([("words", 328.0, 330.0)], "vtt")
 
 
 def test_transcribe_file_reports_the_unpadded_duration(tmp_path: Path) -> None:
@@ -1353,6 +1455,18 @@ def test_merged_dtw_times_stay_inside_their_chunk() -> None:
     )
     (word,) = merged["segments"][0]["words"]
     assert 30_000 <= word["t_dtw"] <= 60_000
+
+
+def test_merged_dtw_times_move_with_their_segment() -> None:
+    """A late segment keeps the distance between its start and its DTW times."""
+    words = [{"word": "w", "start": 301.0, "end": 301.4, "t_dtw": 30_120}]
+    segment = {"start": 301.0, "end": 302.0, "words": words}
+    response = json.dumps({"text": "w", "segments": [segment]})
+    merged = json.loads(
+        merge_transcripts([response], [300.0], "verbose_json", ends=[600.0]),
+    )
+    assert merged["segments"][0]["start"] == 599.5
+    assert merged["segments"][0]["words"][0]["t_dtw"] == 59_970
 
 
 def test_merged_words_without_times_stay_without_times() -> None:

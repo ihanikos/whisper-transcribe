@@ -100,8 +100,6 @@ def test_cli_transcribes_chunked_mp3_without_temporary_wav_files(
     assert duration > MAX_CHUNK_SECONDS
 
     log_file = tmp_path / "whisper-transcribe.log"
-    transcript = mp3.with_suffix(".vtt").resolve()
-    allowed_writes = {transcript, log_file.resolve()}
     writes: list[Path] = []
     audit_active = True
 
@@ -129,7 +127,9 @@ def test_cli_transcribes_chunked_mp3_without_temporary_wav_files(
 
     assert code == EXIT_OK
     assert len(_mock_server) > 1
-    assert set(writes) == allowed_writes
+    (temporary,) = set(writes) - {log_file.resolve()}
+    assert temporary.parent == recording_dir.resolve()
+    assert temporary.suffix == ".tmp"
     assert {path.name for path in recording_dir.iterdir()} == {"long.mp3", "long.vtt"}
     assert list(system_temp.iterdir()) == []
 

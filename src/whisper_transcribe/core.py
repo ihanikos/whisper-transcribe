@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import math
 import re
+import shutil
 import time
+import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -172,8 +174,27 @@ def transcribe_file(
     except UnicodeEncodeError as exc:
         msg = f"{mp3_path} transcript cannot be encoded as UTF-8"
         raise TranscriptionError(msg) from exc
-    output.write_bytes(transcript_bytes)
+    try:
+        _write_whole_file(output, transcript_bytes)
+    except OSError as exc:
+        msg = f"cannot write {output}: {exc.strerror}"
+        raise TranscriptionError(msg) from exc
     return FileResult(mp3_path, output, "written")
+
+
+def _write_whole_file(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` completely, or leave ``path`` as it was."""
+    target = path.resolve()  # keep a symlink, and replace the file it points to
+    temporary = target.with_name(f".whisper-transcribe-{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("xb") as file:
+            file.write(data)
+        if target.exists():
+            with target.open("r+b"):  # refuse a write-protected file
+                shutil.copymode(target, temporary)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _detect_language(client: Transcriber, wav_bytes: bytes, *, fallback: str) -> str:

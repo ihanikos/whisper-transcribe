@@ -24,8 +24,10 @@ that destroys frame headers has no knowable duration, so later audio can move
 earlier. A file with no decodable packet fails. Gap-only chunks are skipped
 while their time remains in the file timeline, including the total duration
 reported by JSON output.
-WAV headers and payloads exist only in memory, and only the transcript output
-file (`.vtt`, `.srt`, etc.) is written.
+WAV headers and payloads exist only in memory. Only the transcript output file
+(`.vtt`, `.srt`, etc.) is written. It is first written as a hidden `.tmp` file in
+the same folder and then moved into place, so a failed write leaves no partial
+transcript and keeps the old one.
 
 **Every chunk is sent with a language.** whisper.cpp treats each request
 independently and assumes English when no language is given. With the default
