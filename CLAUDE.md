@@ -50,9 +50,9 @@ chunk boundary.
 
 **Merged cue times stay inside their chunk.** The server can report an end
 beyond the audio it was sent, so times are capped at the end of the chunk's
-audio. A cue that starts after that end keeps its text: it gets the last second
-of the chunk, and earlier cues make room. A file that fits in one request keeps
-the server's times.
+audio. A cue that starts after that end keeps its text: it gets the last half
+second of the chunk, and earlier cues make room but keep at least as much. A
+file that fits in one request keeps the server's times.
 
 ## Execution logs
 

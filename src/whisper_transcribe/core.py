@@ -37,9 +37,10 @@ MIN_DETECTION_SECONDS = 1.0
 # more. They still find speech after a long opening of music.
 MAX_DETECTION_WINDOWS = 4
 
-# Time given to a cue that the server placed entirely after its chunk's audio.
-# Its words can be real, and players do not show a cue without a duration.
-LATE_CUE_SECONDS = 1.0
+# Time given to a cue that the server placed entirely after its chunk's audio,
+# and kept for each cue that has to make room for it. Its words can be real, and
+# players do not show a cue without a duration.
+LATE_CUE_SECONDS = 0.5
 
 # Cue timestamps in vtt/srt: optional hours, minutes, seconds, ms.
 _CLOCK_RE = re.compile(r"(?:(\d+):)?(\d+):(\d{2})([.,])(\d{3})")
@@ -274,16 +275,21 @@ def _fit_times(
     """Shift a chunk's (start, end) times by ``offset`` and end them by ``limit``.
 
     The server can report times beyond the audio it was sent. A cue that lies
-    there entirely moves to just before ``limit``, and earlier cues make room.
+    there entirely moves to just before ``limit``. Earlier cues make room, and
+    start earlier when they would keep less time than the late cue gets. In a
+    chunk too short for that, every cue gets an equal part of the chunk.
     """
+    step = min(LATE_CUE_SECONDS, (limit - offset) / max(1, len(times)))
+    latest_end = limit
     fitted: list[tuple[float, float]] = []
     for relative_start, relative_end in reversed(times):
         start = relative_start + offset
-        end = min(relative_end + offset, limit)
+        end = min(relative_end + offset, latest_end)
         # Compare as written: vtt and srt times have whole milliseconds.
-        if round(start, 3) >= round(limit, 3):
-            start, end = max(offset, limit - LATE_CUE_SECONDS), limit
-            limit = start
+        is_late = round(start, 3) >= round(limit, 3)
+        if is_late or (latest_end < limit and start > latest_end - step):
+            start, end = latest_end - step, latest_end
+            latest_end = start
         fitted.append((start, end))
     return fitted[::-1]
 

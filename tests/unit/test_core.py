@@ -1043,9 +1043,9 @@ LATE_SPEECH = [
     ("later words", 332.0, 333.0),
 ]
 FITTED_SPEECH = [
-    ("last words", 298.0, 298.13),
-    ("late words", 298.13, 299.13),
-    ("later words", 299.13, 300.13),
+    ("last words", 298.0, 299.13),
+    ("late words", 299.13, 299.63),
+    ("later words", 299.63, 300.13),
     ("next words", 300.13, 300.5),
 ]
 
@@ -1123,7 +1123,69 @@ def test_merged_cue_within_a_millisecond_of_the_chunk_end_stays_visible() -> Non
         [0.0, 10.0003],
         "vtt",
     )
-    assert merged == _speech([("words", 9.0, 10.0)], "vtt")
+    assert merged == _speech([("words", 9.5, 10.0)], "vtt")
+
+
+@pytest.mark.parametrize("response_format", ["vtt", "srt", "verbose_json"])
+@pytest.mark.parametrize(
+    ("seconds", "cues", "expected"),
+    [
+        pytest.param(
+            300.0,
+            [(290.0, 298.98), (298.98, 300.0), (301.0, 302.0)],
+            [(290.0, 298.98), (298.98, 299.5), (299.5, 300.0)],
+            id="earlier cue has enough time",
+        ),
+        pytest.param(
+            300.0,
+            [(290.0, 299.25), (299.25, 299.75), (299.75, 300.0), (301.0, 302.0)],
+            [(290.0, 298.5), (298.5, 299.0), (299.0, 299.5), (299.5, 300.0)],
+            id="earlier cues start earlier",
+        ),
+        pytest.param(
+            0.9,
+            [(0.1, 0.8), (1.0, 2.0), (2.0, 3.0)],
+            [(0.0, 0.3), (0.3, 0.6), (0.6, 0.9)],
+            id="chunk shorter than a second",
+        ),
+        pytest.param(
+            300.0,
+            [(299.7, 299.8), (299.8, 330.0)],
+            [(299.7, 299.8), (299.8, 300.0)],
+            id="no late cue",
+        ),
+    ],
+)
+def test_every_cue_stays_visible_next_to_late_cues(
+    response_format: str,
+    seconds: float,
+    cues: list[tuple[float, float]],
+    expected: list[tuple[float, float]],
+) -> None:
+    """Late cues and the cues before them share the end of the chunk."""
+    offset = 600.0
+    merged = merge_transcripts(
+        [
+            _speech(
+                [(f"words {i}", *times) for i, times in enumerate(cues)],
+                response_format,
+            ),
+        ],
+        [offset],
+        response_format,
+        ends=[offset + seconds],
+    )
+    spoken = [
+        (f"words {i}", start + offset, end + offset)
+        for i, (start, end) in enumerate(expected)
+    ]
+    if response_format != "verbose_json":
+        assert merged == _speech(spoken, response_format)
+        return
+    assert [
+        (s["text"], pytest.approx(s["start"]), pytest.approx(s["end"]))
+        for s in json.loads(merged)["segments"]
+    ] == spoken
 
 
 def test_merged_cue_keeps_its_settings_when_its_end_is_capped() -> None:
