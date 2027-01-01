@@ -10,7 +10,6 @@ import httpx
 from whisper_transcribe.audio import WAV_HEADER_SIZE, WHISPER_SAMPLE_RATE
 from whisper_transcribe.client import WhisperClient
 
-DETECTION_SAMPLES = 30 * WHISPER_SAMPLE_RATE
 # whisper.cpp gets no spectrogram frames from this many samples or fewer.
 UNDETECTABLE_SAMPLES = 40
 

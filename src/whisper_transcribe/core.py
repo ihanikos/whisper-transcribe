@@ -41,6 +41,8 @@ MAX_DETECTION_WINDOWS = 4
 # and kept for each cue that has to make room for it. Its words can be real, and
 # players do not show a cue without a duration.
 LATE_CUE_SECONDS = 0.5
+# The same for a word that lies after the new end of its verbose_json segment.
+LATE_WORD_SECONDS = 0.05
 
 # Cue timestamps in vtt/srt: optional hours, minutes, seconds, ms.
 _CLOCK_RE = re.compile(r"(?:(\d+):)?(\d+):(\d{2})([.,])(\d{3})")
@@ -253,8 +255,13 @@ def _merge_cues(
         if vtt:
             lines = _drop_vtt_header(lines)
         cues = [i for i, line in enumerate(lines) if _is_timing_line(line, vtt=vtt)]
-        times = [_cue_times(lines[i]) for i in cues]
-        for i, fitted in zip(cues, _fit_times(times, start, limit), strict=True):
+        times = _fit_times(
+            [_cue_times(lines[i], start) for i in cues],
+            start,
+            limit,
+            LATE_CUE_SECONDS,
+        )
+        for i, fitted in zip(cues, times, strict=True):
             lines[i] = _replace_cue_times(lines[i], fitted)
         block = "\n".join(lines).strip()
         if block:
@@ -269,28 +276,29 @@ def _merge_cues(
 
 def _fit_times(
     times: list[tuple[float, float]],
-    offset: float,
+    earliest: float,
     limit: float,
+    min_seconds: float,
 ) -> list[tuple[float, float]]:
-    """Shift a chunk's (start, end) times by ``offset`` and end them by ``limit``.
+    """End the cues of a chunk, or the words of a segment, by ``limit``.
 
     The server can report times beyond the audio it was sent. A cue that lies
-    there entirely moves to just before ``limit``. Earlier cues make room, and
-    start earlier when they would keep less time than the late cue gets. In a
-    chunk too short for that, every cue gets an equal part of the chunk.
+    there entirely moves to just before ``limit`` and gets ``min_seconds``.
+    Earlier cues make room, and start earlier when they would keep less than
+    that. If ``earliest`` is too close, every cue gets an equal part of the time.
     """
-    step = min(LATE_CUE_SECONDS, (limit - offset) / max(1, len(times)))
+    step = min(min_seconds, (limit - earliest) / max(1, len(times)))
     latest_end = limit
     fitted: list[tuple[float, float]] = []
-    for relative_start, relative_end in reversed(times):
-        start = relative_start + offset
-        end = min(relative_end + offset, latest_end)
+    for start, reported_end in reversed(times):
+        end = max(start, min(reported_end, latest_end))
         # Compare as written: vtt and srt times have whole milliseconds.
         is_late = round(start, 3) >= round(limit, 3)
         if is_late or (latest_end < limit and start > latest_end - step):
-            start, end = latest_end - step, latest_end
-            latest_end = start
-        fitted.append((start, end))
+            fitted.append((latest_end - step, latest_end))
+            latest_end -= step
+        else:
+            fitted.append((start, end))
     return fitted[::-1]
 
 
@@ -329,11 +337,11 @@ def _renumber_srt(blocks: list[str]) -> list[str]:
     return renumbered
 
 
-def _cue_times(line: str) -> tuple[float, float]:
-    """Return the start and end seconds on a cue timing line."""
+def _cue_times(line: str, offset: float) -> tuple[float, float]:
+    """Return the two times that open a cue timing line, shifted by ``offset``."""
     start, end = (
-        _clock_to_seconds(f"{hours or 0}:{minutes}:{seconds}.{millis}")
-        for hours, minutes, seconds, _, millis in _CLOCK_RE.findall(line)
+        _clock_to_seconds(f"{hours or 0}:{minutes}:{seconds}.{millis}") + offset
+        for hours, minutes, seconds, _, millis in _CLOCK_RE.findall(line)[:2]
     )
     return start, end
 
@@ -344,6 +352,7 @@ def _replace_cue_times(line: str, times: tuple[float, float]) -> str:
     return _CLOCK_RE.sub(
         lambda match: _seconds_to_clock(next(values)).replace(".", match.group(4)),
         line,
+        count=2,
     )
 
 
@@ -399,7 +408,12 @@ def _merge_json(
         if isinstance(data.get("duration"), (int, float)):
             chunk_ends.append(start + float(data["duration"]))
         chunk_segments = data.get("segments") or []
-        times = _fit_times([_segment_times(s) for s in chunk_segments], start, limit)
+        times = _fit_times(
+            [_json_times(segment, start) for segment in chunk_segments],
+            start,
+            limit,
+            LATE_CUE_SECONDS,
+        )
         for segment, fitted in zip(chunk_segments, times, strict=True):
             shifted = _shift_segment(segment, fitted, start, limit)
             if "id" in shifted:
@@ -494,48 +508,49 @@ def _validate_json_number(value: object, field: str) -> None:
         raise TranscriptionError(msg)
 
 
-def _segment_times(segment: dict[str, Any]) -> tuple[float, float]:
-    """Return a validated segment's start and end, which the server may omit."""
-    start = float(segment.get("start", 0.0))
-    return start, float(segment.get("end", start))
+def _json_times(item: dict[str, Any], offset: float) -> tuple[float, float]:
+    """Return a segment's or word's times, shifted by ``offset``.
+
+    The server may omit either time. A missing one stands for the widest range.
+    """
+    start = float(item.get("start", 0.0)) + offset
+    return start, float(item.get("end", math.inf)) + offset
+
+
+def _replace_json_times(
+    item: dict[str, Any],
+    times: tuple[float, float],
+) -> dict[str, Any]:
+    """Copy a segment or word with new values for the times it has."""
+    new_times = zip(("start", "end"), times, strict=True)
+    return {**item, **{key: value for key, value in new_times if key in item}}
 
 
 def _shift_segment(
     segment: dict[str, Any],
     times: tuple[float, float],
-    start: float,
+    offset: float,
     limit: float,
 ) -> dict[str, Any]:
-    """Copy a validated json segment with new ``times``, shifting words by ``start``.
-
-    Words end by ``limit``, and by the segment's end when that was moved earlier.
-    """
-    shifted = dict(segment)
-    for key, value in zip(("start", "end"), times, strict=True):
-        if key in shifted:
-            shifted[key] = value
-    if times[1] < _segment_times(segment)[1] + start:
-        limit = times[1]
-    words = shifted.get("words")
-    if isinstance(words, list):
-        shifted_words = []
-        for word in words:
-            if not isinstance(word, dict):
-                shifted_words.append(word)
-                continue
-            shifted_word = {
-                **word,
-                **{
-                    key: min(float(word[key]) + start, limit)
-                    for key in ("start", "end")
-                    if key in word
-                },
-            }
-            t_dtw = word.get("t_dtw")
-            if isinstance(t_dtw, (int, float)) and t_dtw >= 0:
-                shifted_word["t_dtw"] = round(t_dtw + start * 100)
-            shifted_words.append(shifted_word)
-        shifted["words"] = shifted_words
+    """Copy a validated json segment with new ``times`` and its words inside them."""
+    shifted = _replace_json_times(segment, times)
+    words = segment.get("words")
+    if words is None:
+        return shifted
+    start, end = times
+    word_times = [_json_times(word, offset) for word in words]
+    if round(end, 3) < round(_json_times(segment, offset)[1], 3):
+        word_times = _fit_times(word_times, start, end, LATE_WORD_SECONDS)
+    shifted["words"] = []
+    for word, (word_start, word_end) in zip(words, word_times, strict=True):
+        # The server sends some words that end before they start.
+        word_start = min(max(word_start, start), end)  # noqa: PLW2901
+        word_end = min(max(word_end, word_start), end)  # noqa: PLW2901
+        shifted_word = _replace_json_times(word, (word_start, word_end))
+        if word.get("t_dtw", -1) >= 0:
+            dtw_seconds = min(word["t_dtw"] / 100 + offset, limit)
+            shifted_word["t_dtw"] = round(dtw_seconds * 100)
+        shifted["words"].append(shifted_word)
     return shifted
 
 

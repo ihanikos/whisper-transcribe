@@ -1190,12 +1190,92 @@ def test_every_cue_stays_visible_next_to_late_cues(
 
 def test_merged_cue_keeps_its_settings_when_its_end_is_capped() -> None:
     """Only the two times on a cue timing line change."""
-    response = "WEBVTT\n\n00:01.000 --> 00:09.000 align:start\nwords\n"
+    settings = "align:start position:00:00:01.000"
+    response = f"WEBVTT\n\n00:01.000 --> 00:09.000 {settings}\nwords\n"
     merged = merge_transcripts([response, response], [0.0, 5.0], "vtt", ends=[3.0, 9.0])
     assert merged == (
-        "WEBVTT\n\n00:00:01.000 --> 00:00:03.000 align:start\nwords\n\n"
-        "00:00:06.000 --> 00:00:09.000 align:start\nwords\n"
+        f"WEBVTT\n\n00:00:01.000 --> 00:00:03.000 {settings}\nwords\n\n"
+        f"00:00:06.000 --> 00:00:09.000 {settings}\nwords\n"
     )
+
+
+@pytest.mark.parametrize(
+    ("segment", "words", "expected"),
+    [
+        pytest.param(
+            (301.0, 302.0),
+            [(301.0, 301.4), (301.4, 302.0)],
+            [(299.9, 299.95), (299.95, 300.0)],
+            id="segment moved earlier",
+        ),
+        pytest.param(
+            (298.0, 328.0),
+            [(298.5, 303.0), (303.0, 303.0)],
+            [(298.5, 299.95), (299.95, 300.0)],
+            id="segment end capped",
+        ),
+        pytest.param(
+            (10.0, 12.0),
+            [(10.0, 9.5), (10.0, 11.0), (12.0, 12.0)],
+            [(10.0, 10.0), (10.0, 11.0), (12.0, 12.0)],
+            id="word ends before it starts",
+        ),
+        pytest.param(
+            (10.0, 12.0),
+            [(9.0, 11.0), (11.0, 13.0), (13.0, 14.0)],
+            [(10.0, 11.0), (11.0, 12.0), (12.0, 12.0)],
+            id="words outside an unchanged segment",
+        ),
+        pytest.param(
+            (298.0, 300.0003),
+            [(298.0, 300.0), (300.0, 300.0)],
+            [(298.0, 300.0), (300.0, 300.0)],
+            id="segment end changed by less than a millisecond",
+        ),
+        pytest.param(
+            (None, None),
+            [(298.0, 299.0), (301.0, 302.0)],
+            [(298.0, 299.0), (299.95, 300.0)],
+            id="segment without times",
+        ),
+    ],
+)
+def test_merged_words_stay_in_order_inside_their_segment(
+    segment: tuple[float | None, float | None],
+    words: list[tuple[float, float]],
+    expected: list[tuple[float, float]],
+) -> None:
+    """Words past a segment's new end keep a duration, in spoken order."""
+    times = {
+        key: value
+        for key, value in zip(("start", "end"), segment, strict=True)
+        if value is not None
+    }
+    spoken = [{"word": "w", "start": a, "end": b, "t_dtw": 30_500} for a, b in words]
+    response = json.dumps({"text": "w", "segments": [{**times, "words": spoken}]})
+    merged = json.loads(
+        merge_transcripts([response], [600.0], "verbose_json", ends=[900.0]),
+    )
+    (shifted,) = merged["segments"]
+    assert shifted.keys() == {*times, "words"}
+    assert [(w["start"] - 600, w["end"] - 600) for w in shifted["words"]] == [
+        pytest.approx(pair) for pair in expected
+    ]
+    assert {w["t_dtw"] for w in shifted["words"]} == {90_000}
+
+
+def test_merged_words_without_times_stay_without_times() -> None:
+    """A word gets no time that the server did not send."""
+    words = [{"word": "a"}, {"word": "b", "start": 1.0}, {"word": "c", "end": 2.0}]
+    response = json.dumps(
+        {"text": "a b c", "segments": [{"start": 0.0, "end": 2.0, "words": words}]},
+    )
+    merged = json.loads(merge_transcripts([response], [300.0], "verbose_json"))
+    assert merged["segments"][0]["words"] == [
+        {"word": "a"},
+        {"word": "b", "start": 301.0},
+        {"word": "c", "end": 302.0},
+    ]
 
 
 def test_transcribe_file_ends_cues_with_the_audio_of_each_chunk(
