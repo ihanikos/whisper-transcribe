@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import gc
+import io
 import json
+import os
 import struct
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Self
@@ -900,6 +902,39 @@ def test_overwrite_keeps_file_mode_and_symlink(
     assert target.read_text() == CANNED_VTT
     assert target.stat().st_mode & 0o777 == 0o640
     assert list(target.parent.iterdir()) == [target]
+
+
+def test_text_is_written_next_to_the_target_with_its_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    _short_file: None,
+    tmp_path: Path,
+) -> None:
+    """A private transcript is never readable by others, also behind a symlink."""
+    target = tmp_path / "elsewhere" / "target.vtt"
+    target.parent.mkdir()
+    target.write_text("old")
+    target.chmod(0o600)
+    (tmp_path / "audio.vtt").symlink_to(target)
+    writes: list[tuple[Path, int]] = []
+    real_open = Path.open
+
+    class RecordingFile(io.FileIO):
+        def write(self, data: Any) -> int:  # noqa: ANN401
+            mode = os.fstat(self.fileno()).st_mode & 0o777
+            writes.append((Path(str(self.name)).parent, mode))
+            return super().write(data)
+
+    def open_recorded(
+        path: Path, mode: str, buffering: int = -1
+    ) -> IO[Any] | io.FileIO:
+        if path.suffix == ".tmp":
+            return RecordingFile(path, mode)
+        return real_open(path, mode, buffering)
+
+    monkeypatch.setattr(Path, "open", open_recorded)
+    options = TranscribeOptions(overwrite=True)
+    transcribe_file(tmp_path / "audio.mp3", FakeClient(), options)
+    assert writes == [(target.parent, 0o600)]
 
 
 def test_new_transcript_gets_the_default_file_mode(

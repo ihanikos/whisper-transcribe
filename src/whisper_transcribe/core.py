@@ -188,10 +188,10 @@ def _write_whole_file(path: Path, data: bytes) -> None:
     temporary = target.with_name(f".whisper-transcribe-{uuid.uuid4().hex}.tmp")
     try:
         with temporary.open("xb") as file:
+            if target.exists():
+                with target.open("r+b"):  # refuse a write-protected file
+                    shutil.copymode(target, temporary)
             file.write(data)
-        if target.exists():
-            with target.open("r+b"):  # refuse a write-protected file
-                shutil.copymode(target, temporary)
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
