@@ -41,8 +41,6 @@ MAX_DETECTION_WINDOWS = 4
 # and kept for each cue that has to make room for it. Its words can be real, and
 # players do not show a cue without a duration.
 LATE_CUE_SECONDS = 0.5
-# The same for a word that lies after the new end of its verbose_json segment.
-LATE_WORD_SECONDS = 0.05
 
 # Cue timestamps in vtt/srt: optional hours, minutes, seconds, ms.
 _CLOCK_RE = re.compile(r"(?:(\d+):)?(\d+):(\d{2})([.,])(\d{3})")
@@ -259,7 +257,6 @@ def _merge_cues(
             [_cue_times(lines[i], start) for i in cues],
             start,
             limit,
-            LATE_CUE_SECONDS,
         )
         for i, fitted in zip(cues, times, strict=True):
             lines[i] = _replace_cue_times(lines[i], fitted)
@@ -278,16 +275,15 @@ def _fit_times(
     times: list[tuple[float, float]],
     earliest: float,
     limit: float,
-    min_seconds: float,
 ) -> list[tuple[float, float]]:
-    """End the cues of a chunk, or the words of a segment, by ``limit``.
+    """End the cues of a chunk by ``limit``.
 
     The server can report times beyond the audio it was sent. A cue that lies
-    there entirely moves to just before ``limit`` and gets ``min_seconds``.
-    Earlier cues make room, and start earlier when they would keep less than
-    that. If ``earliest`` is too close, every cue gets an equal part of the time.
+    there entirely moves to just before ``limit``. Earlier cues make room, and
+    start earlier when they would keep less time than the late cue gets. In a
+    chunk too short for that, every cue gets an equal part of the chunk.
     """
-    step = min(min_seconds, (limit - earliest) / max(1, len(times)))
+    step = min(LATE_CUE_SECONDS, (limit - earliest) / max(1, len(times)))
     latest_end = limit
     fitted: list[tuple[float, float]] = []
     for start, reported_end in reversed(times):
@@ -412,7 +408,6 @@ def _merge_json(
             [_json_times(segment, start) for segment in chunk_segments],
             start,
             limit,
-            LATE_CUE_SECONDS,
         )
         for segment, fitted in zip(chunk_segments, times, strict=True):
             shifted = _shift_segment(segment, fitted, start, limit)
@@ -532,20 +527,23 @@ def _shift_segment(
     offset: float,
     limit: float,
 ) -> dict[str, Any]:
-    """Copy a validated json segment with new ``times`` and its words inside them."""
+    """Copy a validated json segment with new ``times`` and its words inside them.
+
+    Words move with their segment. Those still outside it get zero length at its
+    edge, as the server does itself, so that correct words keep their times.
+    """
     shifted = _replace_json_times(segment, times)
     words = segment.get("words")
     if words is None:
         return shifted
     start, end = times
-    word_times = [_json_times(word, offset) for word in words]
-    if round(end, 3) < round(_json_times(segment, offset)[1], 3):
-        word_times = _fit_times(word_times, start, end, LATE_WORD_SECONDS)
+    offset += start - _json_times(segment, offset)[0]
     shifted["words"] = []
-    for word, (word_start, word_end) in zip(words, word_times, strict=True):
+    for word in words:
+        word_start, word_end = _json_times(word, offset)
+        word_start = min(max(word_start, start), end)
         # The server sends some words that end before they start.
-        word_start = min(max(word_start, start), end)  # noqa: PLW2901
-        word_end = min(max(word_end, word_start), end)  # noqa: PLW2901
+        word_end = min(max(word_end, word_start), end)
         shifted_word = _replace_json_times(word, (word_start, word_end))
         if word.get("t_dtw", -1) >= 0:
             dtw_seconds = min(word["t_dtw"] / 100 + offset, limit)

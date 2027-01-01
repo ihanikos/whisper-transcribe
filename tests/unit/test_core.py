@@ -1205,13 +1205,13 @@ def test_merged_cue_keeps_its_settings_when_its_end_is_capped() -> None:
         pytest.param(
             (301.0, 302.0),
             [(301.0, 301.4), (301.4, 302.0)],
-            [(299.9, 299.95), (299.95, 300.0)],
+            [(299.5, 299.9), (299.9, 300.0)],
             id="segment moved earlier",
         ),
         pytest.param(
             (298.0, 328.0),
-            [(298.5, 303.0), (303.0, 303.0)],
-            [(298.5, 299.95), (299.95, 300.0)],
+            [(298.5, 299.9), (299.9, 303.0), (303.0, 304.0)],
+            [(298.5, 299.9), (299.9, 300.0), (300.0, 300.0)],
             id="segment end capped",
         ),
         pytest.param(
@@ -1227,15 +1227,9 @@ def test_merged_cue_keeps_its_settings_when_its_end_is_capped() -> None:
             id="words outside an unchanged segment",
         ),
         pytest.param(
-            (298.0, 300.0003),
-            [(298.0, 300.0), (300.0, 300.0)],
-            [(298.0, 300.0), (300.0, 300.0)],
-            id="segment end changed by less than a millisecond",
-        ),
-        pytest.param(
             (None, None),
             [(298.0, 299.0), (301.0, 302.0)],
-            [(298.0, 299.0), (299.95, 300.0)],
+            [(298.0, 299.0), (300.0, 300.0)],
             id="segment without times",
         ),
     ],
@@ -1245,7 +1239,7 @@ def test_merged_words_stay_in_order_inside_their_segment(
     words: list[tuple[float, float]],
     expected: list[tuple[float, float]],
 ) -> None:
-    """Words past a segment's new end keep a duration, in spoken order."""
+    """Words move with their segment, and only wrong word times change."""
     times = {
         key: value
         for key, value in zip(("start", "end"), segment, strict=True)
