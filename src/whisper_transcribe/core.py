@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import math
 import re
+import shutil
 import time
+import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -14,13 +16,33 @@ import structlog
 from whisper_transcribe.audio import (
     AudioConversionError,
     iter_wav_chunks,
+    iter_wav_windows,
+    wav_seconds,
 )
-from whisper_transcribe.client import TranscriptionError
+from whisper_transcribe.client import AUTO_LANGUAGE, TranscriptionError
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from whisper_transcribe.client import DetectedLanguage
+
 log = structlog.get_logger()
+
+# whisper.cpp detects the language from 30 seconds of audio. It labels music,
+# silence, and noise as English, but with a lower probability than speech.
+DETECTION_WINDOW_SECONDS = 30.0
+MIN_LANGUAGE_PROBABILITY = 0.95
+# One second of speech was enough to avoid a certain but wrong result.
+MIN_DETECTION_SECONDS = 1.0
+# Spread over the chunk, four windows gave the same language as all of them in
+# the English, German, and Finnish recordings. A less certain language can need
+# more. They still find speech after a long opening of music.
+MAX_DETECTION_WINDOWS = 4
+
+# Time given to a cue that the server placed entirely after its chunk's audio,
+# and kept for each cue that has to make room for it. Its words can be real, and
+# players do not show a cue without a duration.
+LATE_CUE_SECONDS = 0.5
 
 # Cue timestamps in vtt/srt: optional hours, minutes, seconds, ms.
 _CLOCK_RE = re.compile(r"(?:(\d+):)?(\d+):(\d{2})([.,])(\d{3})")
@@ -41,8 +63,13 @@ class Transcriber(Protocol):
         *,
         response_format: str = ...,
         temperature: float = ...,
+        language: str = ...,
     ) -> str:
         """Return the transcript of ``audio`` in ``response_format``."""
+        ...
+
+    def detect_language(self, audio: bytes) -> DetectedLanguage | None:
+        """Return the likeliest language at the start of ``audio``, if known."""
         ...
 
 
@@ -66,6 +93,7 @@ class TranscribeOptions:
 
     response_format: str = "vtt"
     temperature: float = 0.0
+    language: str = AUTO_LANGUAGE
     recursive: bool = False
     overwrite: bool = False
 
@@ -112,23 +140,33 @@ def transcribe_file(
     log.info("chunking", file=str(mp3_path))
     parts: list[str] = []
     starts: list[float] = []
+    ends: list[float] = []
+    language = options.language
     chunks = iter_wav_chunks(mp3_path)
     for start, wav_bytes in chunks:
+        if options.language == AUTO_LANGUAGE:
+            language = _detect_language(client, wav_bytes, fallback=language)
         parts.append(
             client.transcribe(
                 wav_bytes,
                 response_format=options.response_format,
                 temperature=options.temperature,
+                language=language,
             ),
         )
         starts.append(start)
+        ends.append(start + wav_seconds(wav_bytes))
     if not parts:
         msg = f"{mp3_path} contains no decodable audio"
         raise AudioConversionError(msg)
+    if chunks.duration_seconds is not None:
+        # The last chunk can be padded beyond the end of the recording.
+        ends[-1] = min(ends[-1], chunks.duration_seconds)
     transcript = merge_transcripts(
         parts,
         starts,
         options.response_format,
+        ends=ends,
         duration_seconds=chunks.duration_seconds,
     )
     try:
@@ -136,8 +174,51 @@ def transcribe_file(
     except UnicodeEncodeError as exc:
         msg = f"{mp3_path} transcript cannot be encoded as UTF-8"
         raise TranscriptionError(msg) from exc
-    output.write_bytes(transcript_bytes)
+    try:
+        _write_whole_file(output, transcript_bytes)
+    except OSError as exc:
+        msg = f"cannot write {output}: {exc.strerror}"
+        raise TranscriptionError(msg) from exc
     return FileResult(mp3_path, output, "written")
+
+
+def _write_whole_file(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` completely, or leave ``path`` as it was."""
+    target = path.resolve()  # keep a symlink, and replace the file it points to
+    temporary = target.with_name(f".whisper-transcribe-{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("xb") as file:
+            if target.exists():
+                with target.open("r+b"):  # refuse a write-protected file
+                    shutil.copymode(target, temporary)
+            file.write(data)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _detect_language(client: Transcriber, wav_bytes: bytes, *, fallback: str) -> str:
+    """Return the first confidently detected language in a chunk.
+
+    Each request is decoded independently, so a chunk that opens with music or
+    silence would otherwise be transcribed as English. ``fallback`` is used when
+    no window is certain: the previous chunk's language, or the server's guess.
+    Audio too short for a detection window uses the fallback as well.
+    """
+    try:
+        for window in iter_wav_windows(
+            wav_bytes,
+            DETECTION_WINDOW_SECONDS,
+            min_seconds=MIN_DETECTION_SECONDS,
+            limit=MAX_DETECTION_WINDOWS,
+        ):
+            detected = client.detect_language(window)
+            if detected and detected.probability >= MIN_LANGUAGE_PROBABILITY:
+                log.debug("language_detected", language=detected.code)
+                return detected.code
+    except TranscriptionError as exc:
+        log.warning("language_detection_failed", error=str(exc), language=fallback)
+    return fallback
 
 
 def merge_transcripts(
@@ -145,14 +226,18 @@ def merge_transcripts(
     starts: list[float],
     response_format: str,
     *,
+    ends: list[float] | None = None,
     duration_seconds: float | None = None,
 ) -> str:
     """Merge per-chunk server responses into one transcript.
 
     Timestamps in each part are shifted forward by the chunk's start offset
-    so they point at file-absolute positions. A response starting at zero is
-    returned verbatim when its format and duration need no adjustment.
+    so they point at file-absolute positions, and kept before the chunk's end.
+    Without ``ends``, each chunk lasts until the next one starts. A single
+    response starting at zero is returned verbatim when its format and duration
+    need no adjustment.
     """
+    limits = [*starts[1:], math.inf] if ends is None else ends
     if len(parts) == 1 and starts[0] == 0 and parts[0].strip():
         if response_format in ("json", "verbose_json"):
             response = _parse_json_response(parts[0])
@@ -171,24 +256,34 @@ def merge_transcripts(
         else:
             return parts[0]
     if response_format in ("vtt", "srt"):
-        return _merge_cues(parts, starts, vtt=response_format == "vtt")
+        return _merge_cues(parts, starts, limits, vtt=response_format == "vtt")
     if response_format == "text":
         text_parts = [part.strip() for part in parts if part.strip()]
         return "\n".join(text_parts) + ("\n" if text_parts else "")
-    return _merge_json(parts, starts, duration_seconds=duration_seconds)
+    return _merge_json(parts, starts, limits, duration_seconds=duration_seconds)
 
 
-def _merge_cues(parts: list[str], starts: list[float], *, vtt: bool) -> str:
+def _merge_cues(
+    parts: list[str],
+    starts: list[float],
+    limits: list[float],
+    *,
+    vtt: bool,
+) -> str:
     """Shift, strip headers from, and join vtt/srt cue blocks."""
     blocks: list[str] = []
-    for part, start in zip(parts, starts, strict=True):
+    for part, start, limit in zip(parts, starts, limits, strict=True):
         lines = part.splitlines()
         if vtt:
             lines = _drop_vtt_header(lines)
-        lines = [
-            _shift_clock_line(line, start) if _is_timing_line(line, vtt=vtt) else line
-            for line in lines
-        ]
+        cues = [i for i, line in enumerate(lines) if _is_timing_line(line, vtt=vtt)]
+        times = _fit_times(
+            [_cue_times(lines[i], start) for i in cues],
+            start,
+            limit,
+        )
+        for i, fitted in zip(cues, times, strict=True):
+            lines[i] = _replace_cue_times(lines[i], fitted)
         block = "\n".join(lines).strip()
         if block:
             blocks.append(block)
@@ -198,6 +293,33 @@ def _merge_cues(parts: list[str], starts: list[float], *, vtt: bool) -> str:
         return "WEBVTT\n\n" if vtt else ""
     body = "\n\n".join(blocks) + "\n"
     return f"WEBVTT\n\n{body}" if vtt else body
+
+
+def _fit_times(
+    times: list[tuple[float, float]],
+    earliest: float,
+    limit: float,
+) -> list[tuple[float, float]]:
+    """End the cues of a chunk by ``limit``.
+
+    The server can report times beyond the audio it was sent. A cue that lies
+    there entirely moves to just before ``limit``. Earlier cues make room, and
+    start earlier when they would keep less time than the late cue gets. In a
+    chunk too short for that, every cue gets an equal part of the chunk.
+    """
+    step = min(LATE_CUE_SECONDS, (limit - earliest) / max(1, len(times)))
+    latest_end = limit
+    fitted: list[tuple[float, float]] = []
+    for start, reported_end in reversed(times):
+        end = max(start, min(reported_end, latest_end))
+        # Compare as written: vtt and srt times have whole milliseconds.
+        is_late = round(start, 3) >= round(limit, 3)
+        if is_late or (latest_end < limit and start > latest_end - step):
+            fitted.append((latest_end - step, latest_end))
+            latest_end -= step
+        else:
+            fitted.append((start, end))
+    return fitted[::-1]
 
 
 def _drop_vtt_header(lines: list[str]) -> list[str]:
@@ -235,16 +357,23 @@ def _renumber_srt(blocks: list[str]) -> list[str]:
     return renumbered
 
 
-def _shift_clock_line(line: str, offset: float) -> str:
-    """Shift every clock timestamp on a cue timing line by ``offset`` seconds."""
+def _cue_times(line: str, offset: float) -> tuple[float, float]:
+    """Return the two times that open a cue timing line, shifted by ``offset``."""
+    start, end = (
+        _clock_to_seconds(f"{hours or 0}:{minutes}:{seconds}.{millis}") + offset
+        for hours, minutes, seconds, _, millis in _CLOCK_RE.findall(line)[:2]
+    )
+    return start, end
 
-    def replace(match: re.Match[str]) -> str:
-        seconds = _clock_to_seconds(
-            f"{match.group(1) or 0}:{match.group(2)}:{match.group(3)}.{match.group(5)}",
-        )
-        return _seconds_to_clock(seconds + offset).replace(".", match.group(4))
 
-    return _CLOCK_RE.sub(replace, line)
+def _replace_cue_times(line: str, times: tuple[float, float]) -> str:
+    """Write new times on a cue timing line, keeping its separator and settings."""
+    values = iter(times)
+    return _CLOCK_RE.sub(
+        lambda match: _seconds_to_clock(next(values)).replace(".", match.group(4)),
+        line,
+        count=2,
+    )
 
 
 def _clock_to_seconds(clock: str) -> float:
@@ -265,14 +394,15 @@ def _seconds_to_clock(total: float) -> str:
 def _merge_json(
     parts: list[str],
     starts: list[float],
+    limits: list[float],
     *,
     duration_seconds: float | None = None,
 ) -> str:
     """Merge json / verbose_json chunk responses into one object.
 
-    Shifts segment and word times, combines text, uses the latest absolute
-    chunk end unless the decoder's full duration is available, and resequences
-    segment IDs.
+    Shifts segment and word times and keeps them before the chunk's end, combines
+    text, uses the latest absolute chunk end unless the decoder's full duration is
+    available, and resequences segment IDs.
     """
     responses = [_parse_json_response(part) for part in parts]
     merged = dict(responses[0])
@@ -293,12 +423,18 @@ def _merge_json(
     segments: list[Any] = []
     texts: list[str] = []
     chunk_ends: list[float] = []
-    for data, start in zip(responses, starts, strict=True):
+    for data, start, limit in zip(responses, starts, limits, strict=True):
         texts.append(data["text"] or "")
         if isinstance(data.get("duration"), (int, float)):
             chunk_ends.append(start + float(data["duration"]))
-        for segment in data.get("segments") or []:
-            shifted = _shift_segment(segment, start)
+        chunk_segments = data.get("segments") or []
+        times = _fit_times(
+            [_json_times(segment, start) for segment in chunk_segments],
+            start,
+            limit,
+        )
+        for segment, fitted in zip(chunk_segments, times, strict=True):
+            shifted = _shift_segment(segment, fitted, start, limit)
             if "id" in shifted:
                 shifted["id"] = len(segments)
             segments.append(shifted)
@@ -391,32 +527,52 @@ def _validate_json_number(value: object, field: str) -> None:
         raise TranscriptionError(msg)
 
 
-def _shift_segment(segment: dict[str, Any], start: float) -> dict[str, Any]:
-    """Copy a validated json segment and its word times, shifted by ``start``."""
-    shifted = dict(segment)
-    for key in ("start", "end"):
-        if key in shifted:
-            shifted[key] = float(shifted[key]) + start
-    words = shifted.get("words")
-    if isinstance(words, list):
-        shifted_words = []
-        for word in words:
-            if not isinstance(word, dict):
-                shifted_words.append(word)
-                continue
-            shifted_word = {
-                **word,
-                **{
-                    key: float(word[key]) + start
-                    for key in ("start", "end")
-                    if key in word
-                },
-            }
-            t_dtw = word.get("t_dtw")
-            if isinstance(t_dtw, (int, float)) and t_dtw >= 0:
-                shifted_word["t_dtw"] = round(t_dtw + start * 100)
-            shifted_words.append(shifted_word)
-        shifted["words"] = shifted_words
+def _json_times(item: dict[str, Any], offset: float) -> tuple[float, float]:
+    """Return a segment's or word's times, shifted by ``offset``.
+
+    The server may omit either time. A missing one stands for the widest range.
+    """
+    start = float(item.get("start", 0.0)) + offset
+    return start, float(item.get("end", math.inf)) + offset
+
+
+def _replace_json_times(
+    item: dict[str, Any],
+    times: tuple[float, float],
+) -> dict[str, Any]:
+    """Copy a segment or word with new values for the times it has."""
+    new_times = zip(("start", "end"), times, strict=True)
+    return {**item, **{key: value for key, value in new_times if key in item}}
+
+
+def _shift_segment(
+    segment: dict[str, Any],
+    times: tuple[float, float],
+    offset: float,
+    limit: float,
+) -> dict[str, Any]:
+    """Copy a validated json segment with new ``times`` and its words inside them.
+
+    Words move with their segment. Those still outside it get zero length at its
+    edge, as the server does itself, so that correct words keep their times.
+    """
+    shifted = _replace_json_times(segment, times)
+    words = segment.get("words")
+    if words is None:
+        return shifted
+    start, end = times
+    word_offset = offset + (start - _json_times(segment, offset)[0])
+    shifted["words"] = []
+    for word in words:
+        word_start, word_end = _json_times(word, word_offset)
+        word_start = min(max(word_start, start), end)
+        # The server sends some words that end before they start.
+        word_end = min(max(word_end, word_start), end)
+        shifted_word = _replace_json_times(word, (word_start, word_end))
+        if word.get("t_dtw", -1) >= 0:
+            dtw_seconds = word["t_dtw"] / 100 + word_offset
+            shifted_word["t_dtw"] = round(min(max(dtw_seconds, offset), limit) * 100)
+        shifted["words"].append(shifted_word)
     return shifted
 
 
@@ -445,7 +601,9 @@ def transcribe_directory(
         started = time.monotonic()
         try:
             result = transcribe_file(mp3_path, client, options)
-        except (AudioConversionError, TranscriptionError) as exc:
+        except Exception as exc:
+            # An odd server response or file can raise anything. The traceback is
+            # logged, so a programming error stays visible.
             elapsed = round(time.monotonic() - started, 2)
             log.exception(
                 "transcription_failed",
@@ -454,7 +612,10 @@ def transcribe_directory(
                 elapsed_seconds=elapsed,
             )
             output = transcript_path(mp3_path, options.response_format)
-            result = FileResult(mp3_path, output, "failed", str(exc))
+            detail = str(exc)
+            if not isinstance(exc, (AudioConversionError, TranscriptionError)):
+                detail = f"unexpected {type(exc).__name__}: {exc}"
+            result = FileResult(mp3_path, output, "failed", detail)
         else:
             elapsed = round(time.monotonic() - started, 2)
             log.info(

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import gc
+import io
 import json
+import os
 import struct
-from typing import TYPE_CHECKING, Self
+from pathlib import Path
+from typing import IO, TYPE_CHECKING, Any, Self
 
 import av
 import pytest
@@ -14,11 +17,12 @@ import structlog.testing
 from tests.mp3gen import corrupt_mp3_packets, write_mp3
 from whisper_transcribe.audio import (
     MAX_CHUNK_SECONDS,
+    MIN_CHUNK_SAMPLES,
     WAV_HEADER_SIZE,
     WHISPER_SAMPLE_RATE,
     AudioConversionError,
 )
-from whisper_transcribe.client import TranscriptionError
+from whisper_transcribe.client import DetectedLanguage, TranscriptionError
 from whisper_transcribe.core import (
     FileResult,
     TranscribeOptions,
@@ -31,13 +35,45 @@ from whisper_transcribe.core import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
 
 CANNED_VTT = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello world.\n"
 CHUNK_VTT = "WEBVTT\n\n00:00:10.000 --> 00:00:11.000\nchunk text.\n"
 
 
-class FakeClient:
+class NoDetectionClient:
+    """Base for stub transcribers that never recognize a language."""
+
+    def detect_language(self, audio: bytes) -> DetectedLanguage | None:  # noqa: ARG002
+        """Report no detected language."""
+        return None
+
+
+class LanguageClient(NoDetectionClient):
+    """Replay detection results in order and record each requested language."""
+
+    def __init__(self, detections: list[DetectedLanguage | None]) -> None:
+        """Store the detection results for successive 30-second windows."""
+        self.detections = iter(detections)
+        self.languages: list[str] = []
+
+    def detect_language(self, audio: bytes) -> DetectedLanguage | None:  # noqa: ARG002
+        """Return the next detection result."""
+        return next(self.detections)
+
+    def transcribe(
+        self,
+        audio: bytes,  # noqa: ARG002
+        *,
+        response_format: str = "vtt",  # noqa: ARG002
+        temperature: float = 0.0,  # noqa: ARG002
+        language: str = "auto",
+    ) -> str:
+        """Record the requested language and return the canned VTT string."""
+        self.languages.append(language)
+        return CANNED_VTT
+
+
+class FakeClient(NoDetectionClient):
     """Stub transcriber that returns a canned VTT string."""
 
     def __init__(self) -> None:
@@ -50,6 +86,7 @@ class FakeClient:
         *,
         response_format: str = "vtt",  # noqa: ARG002
         temperature: float = 0.0,  # noqa: ARG002
+        language: str = "auto",  # noqa: ARG002
     ) -> str:
         """Return the canned VTT string."""
         self.calls += 1
@@ -70,6 +107,7 @@ class CapturingClient(FakeClient):
         *,
         response_format: str = "vtt",
         temperature: float = 0.0,
+        language: str = "auto",
     ) -> str:
         """Capture the submitted WAV and return the canned response."""
         self.audio.append(audio)
@@ -77,10 +115,11 @@ class CapturingClient(FakeClient):
             audio,
             response_format=response_format,
             temperature=temperature,
+            language=language,
         )
 
 
-class ChunkVTTClient:
+class ChunkVTTClient(NoDetectionClient):
     """Stub transcriber that returns the same chunk-relative VTT per call."""
 
     def __init__(self, *, calls: int | None = None) -> None:
@@ -94,6 +133,7 @@ class ChunkVTTClient:
         *,
         response_format: str = "vtt",  # noqa: ARG002
         temperature: float = 0.0,  # noqa: ARG002
+        language: str = "auto",  # noqa: ARG002
     ) -> str:
         """Return CHUNK_VTT, or raise once the call budget is spent."""
         self.calls += 1
@@ -103,7 +143,7 @@ class ChunkVTTClient:
         return CHUNK_VTT
 
 
-class FailingClient:
+class FailingClient(NoDetectionClient):
     """Stub transcriber that always raises TranscriptionError."""
 
     def transcribe(
@@ -112,6 +152,7 @@ class FailingClient:
         *,
         response_format: str = "vtt",  # noqa: ARG002
         temperature: float = 0.0,  # noqa: ARG002
+        language: str = "auto",  # noqa: ARG002
     ) -> str:
         """Raise TranscriptionError on every call."""
         msg = "server unreachable"
@@ -135,7 +176,7 @@ class FakeChunkStream:
         return iter(self.chunks)
 
 
-class FixedResponseClient:
+class FixedResponseClient(NoDetectionClient):
     """Return a response body unchanged for every request."""
 
     def __init__(self, response: str) -> None:
@@ -149,6 +190,7 @@ class FixedResponseClient:
         *,
         response_format: str = "vtt",  # noqa: ARG002
         temperature: float = 0.0,  # noqa: ARG002
+        language: str = "auto",  # noqa: ARG002
     ) -> str:
         """Return the configured response and count the request."""
         self.calls += 1
@@ -347,7 +389,7 @@ def test_transcribe_file_shifts_single_chunk_after_initial_gap(
     """A lone response starting after a skipped gap gets absolute timestamps."""
     monkeypatch.setattr(
         "whisper_transcribe.core.iter_wav_chunks",
-        lambda _p: FakeChunkStream([(300.0, b"\x00" * 46)], 600.0),
+        lambda _p: FakeChunkStream([(300.0, bytes(10 * WINDOW_BYTES))], 600.0),
     )
     mp3 = tmp_path / "initial-gap.mp3"
     mp3.touch()
@@ -536,7 +578,7 @@ def test_transcribe_file_rejects_unencodable_merged_text_before_writing(
         ),
     )
 
-    class SurrogateClient:
+    class SurrogateClient(NoDetectionClient):
         def __init__(self) -> None:
             self.responses = [json.dumps({"text": "a\ud83d b"}), '{"text":"later"}']
 
@@ -546,6 +588,7 @@ def test_transcribe_file_rejects_unencodable_merged_text_before_writing(
             *,
             response_format: str = "json",  # noqa: ARG002
             temperature: float = 0.0,  # noqa: ARG002
+            language: str = "auto",  # noqa: ARG002
         ) -> str:
             return self.responses.pop(0)
 
@@ -582,7 +625,7 @@ def test_transcribe_directory_continues_after_invalid_json_shape(
     (tmp_path / "a.mp3").touch()
     (tmp_path / "b.mp3").touch()
 
-    class SequencedClient:
+    class SequencedClient(NoDetectionClient):
         def __init__(self) -> None:
             self.responses = [
                 '{"text":"bad","segments":5}',
@@ -595,6 +638,7 @@ def test_transcribe_directory_continues_after_invalid_json_shape(
             *,
             response_format: str = "verbose_json",  # noqa: ARG002
             temperature: float = 0.0,  # noqa: ARG002
+            language: str = "auto",  # noqa: ARG002
         ) -> str:
             return self.responses.pop(0)
 
@@ -607,6 +651,54 @@ def test_transcribe_directory_continues_after_invalid_json_shape(
     assert [result.status for result in results] == ["failed", "written"]
     assert not (tmp_path / "a.json").exists()
     assert json.loads((tmp_path / "b.json").read_text())["text"] == "good"
+
+
+@pytest.mark.parametrize(
+    ("response_format", "response"),
+    [
+        ("vtt", f"WEBVTT\n\n{'9' * 5_000}:00:00.000 --> 00:00:01.000\nwords\n"),
+        ("srt", f"1\n{'9' * 400}:00:00,000 --> 00:00:01,000\nwords\n"),
+    ],
+)
+def test_transcribe_directory_continues_after_an_unexpected_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    response_format: str,
+    response: str,
+) -> None:
+    """A response that no check expects fails its file and logs the traceback."""
+    monkeypatch.setattr(
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: FakeChunkStream([(300.0, bytes(WINDOW_BYTES))], 600.0),
+    )
+    (tmp_path / "a.mp3").touch()
+    (tmp_path / "b.mp3").touch()
+    with structlog.testing.capture_logs() as logs:
+        monkeypatch.setattr("whisper_transcribe.core.log", structlog.get_logger())
+        results = transcribe_directory(
+            tmp_path,
+            FixedResponseClient(response),
+            TranscribeOptions(response_format=response_format),
+        )
+    assert [result.status for result in results] == ["failed", "failed"]
+    assert all(result.detail.startswith("unexpected ") for result in results)
+    failures = [entry for entry in logs if entry["event"] == "transcription_failed"]
+    assert [entry["exc_info"] for entry in failures] == [True, True]
+
+
+def test_transcribe_directory_stops_on_keyboard_interrupt(
+    _short_file: None,
+    tmp_path: Path,
+) -> None:
+    """Ctrl-C ends the batch instead of failing one file."""
+
+    class InterruptedClient(NoDetectionClient):
+        def transcribe(self, audio: bytes, **_options: object) -> str:  # noqa: ARG002
+            raise KeyboardInterrupt
+
+    (tmp_path / "a.mp3").touch()
+    with pytest.raises(KeyboardInterrupt):
+        transcribe_directory(tmp_path, InterruptedClient(), TranscribeOptions())
 
 
 def test_merge_json_treats_null_text_as_empty() -> None:
@@ -762,6 +854,124 @@ def test_transcribe_file_overwrites_when_flag_set(
     assert vtt.read_text() == CANNED_VTT
 
 
+@pytest.mark.parametrize("error", [OSError(28, "No space left"), KeyboardInterrupt()])
+def test_old_transcript_survives_a_failed_write(
+    monkeypatch: pytest.MonkeyPatch,
+    _short_file: None,
+    tmp_path: Path,
+    error: BaseException,
+) -> None:
+    """A write that does not finish leaves the folder as it was."""
+    vtt = tmp_path / "audio.vtt"
+    vtt.write_text("old")
+    real_open = Path.open
+
+    def open_full_disk(path: Path, mode: str, buffering: int = -1) -> IO[Any]:
+        file = real_open(path, mode, buffering)
+        if path.suffix == ".tmp":
+            file.write(b"WEB")
+            file.close()
+            raise error
+        return file
+
+    monkeypatch.setattr(Path, "open", open_full_disk)
+    expected = KeyboardInterrupt if isinstance(error, KeyboardInterrupt) else OSError
+    options = TranscribeOptions(overwrite=True)
+    with pytest.raises((expected, TranscriptionError)) as raised:
+        transcribe_file(tmp_path / "audio.mp3", FakeClient(), options)
+    if isinstance(error, OSError):
+        assert str(raised.value) == f"cannot write {vtt}: No space left"
+    assert list(tmp_path.iterdir()) == [vtt]
+    assert vtt.read_bytes() == b"old"
+
+
+def test_overwrite_keeps_file_mode_and_symlink(
+    _short_file: None,
+    tmp_path: Path,
+) -> None:
+    """Replacing a transcript changes only its content."""
+    target = tmp_path / "elsewhere" / "target.vtt"
+    target.parent.mkdir()
+    target.write_text("old")
+    target.chmod(0o640)
+    link = tmp_path / "audio.vtt"
+    link.symlink_to(target)
+    options = TranscribeOptions(overwrite=True)
+    transcribe_file(tmp_path / "audio.mp3", FakeClient(), options)
+    assert link.is_symlink()
+    assert target.read_text() == CANNED_VTT
+    assert target.stat().st_mode & 0o777 == 0o640
+    assert list(target.parent.iterdir()) == [target]
+
+
+def test_text_is_written_next_to_the_target_with_its_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    _short_file: None,
+    tmp_path: Path,
+) -> None:
+    """A private transcript is never readable by others, also behind a symlink."""
+    target = tmp_path / "elsewhere" / "target.vtt"
+    target.parent.mkdir()
+    target.write_text("old")
+    target.chmod(0o600)
+    (tmp_path / "audio.vtt").symlink_to(target)
+    writes: list[tuple[Path, int]] = []
+    real_open = Path.open
+
+    class RecordingFile(io.FileIO):
+        def write(self, data: Any) -> int:  # noqa: ANN401
+            mode = os.fstat(self.fileno()).st_mode & 0o777
+            writes.append((Path(str(self.name)).parent, mode))
+            return super().write(data)
+
+    def open_recorded(
+        path: Path, mode: str, buffering: int = -1
+    ) -> IO[Any] | io.FileIO:
+        if path.suffix == ".tmp":
+            return RecordingFile(path, mode)
+        return real_open(path, mode, buffering)
+
+    monkeypatch.setattr(Path, "open", open_recorded)
+    options = TranscribeOptions(overwrite=True)
+    transcribe_file(tmp_path / "audio.mp3", FakeClient(), options)
+    assert writes == [(target.parent, 0o600)]
+
+
+def test_new_transcript_gets_the_default_file_mode(
+    _short_file: None,
+    tmp_path: Path,
+) -> None:
+    """A new transcript has the same permissions as any new file."""
+    transcribe_file(tmp_path / "audio.mp3", FakeClient(), TranscribeOptions())
+    normal = tmp_path / "normal"
+    normal.touch()
+    assert (tmp_path / "audio.vtt").stat().st_mode == normal.stat().st_mode
+
+
+@pytest.mark.parametrize("protected", ["audio.vtt", "."])
+def test_write_protected_output_is_reported_and_kept(
+    _short_file: None,
+    tmp_path: Path,
+    protected: str,
+) -> None:
+    """A read-only transcript or folder fails the file with a clear message."""
+    vtt = tmp_path / "audio.vtt"
+    vtt.write_text("old")
+    path = tmp_path / protected
+    mode = path.stat().st_mode
+    path.chmod(mode & ~0o222)
+    options = TranscribeOptions(overwrite=True)
+    try:
+        with pytest.raises(
+            TranscriptionError, match=r"cannot write .*audio\.vtt: Perm"
+        ):
+            transcribe_file(tmp_path / "audio.mp3", FakeClient(), options)
+    finally:
+        path.chmod(mode)
+    assert list(tmp_path.iterdir()) == [vtt]
+    assert vtt.read_text() == "old"
+
+
 def test_transcribe_file_merges_chunks_with_shifted_timestamps(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -770,7 +980,7 @@ def test_transcribe_file_merges_chunks_with_shifted_timestamps(
     monkeypatch.setattr(
         "whisper_transcribe.core.iter_wav_chunks",
         lambda _p: FakeChunkStream(
-            [(0.0, b"\x00" * 46), (300.0, b"\x00" * 46)],
+            [(0.0, bytes(10 * WINDOW_BYTES)), (300.0, bytes(10 * WINDOW_BYTES))],
             600.0,
         ),
     )
@@ -785,6 +995,94 @@ def test_transcribe_file_merges_chunks_with_shifted_timestamps(
         "00:00:10.000 --> 00:00:11.000\nchunk text.\n\n"
         "00:05:10.000 --> 00:05:11.000\nchunk text.\n"
     )
+
+
+WINDOW_BYTES = 30 * WHISPER_SAMPLE_RATE * 2
+
+
+def _transcribe_with_language(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    client: LanguageClient,
+    chunk_windows: list[int],
+    language: str = "auto",
+) -> None:
+    """Transcribe stub chunks that each hold a number of detection windows."""
+    chunks = [
+        (index * 300.0, bytes(WAV_HEADER_SIZE + windows * WINDOW_BYTES))
+        for index, windows in enumerate(chunk_windows)
+    ]
+    monkeypatch.setattr(
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: FakeChunkStream(chunks, 600.0),
+    )
+    mp3 = tmp_path / "speech.mp3"
+    mp3.touch()
+    transcribe_file(mp3, client, TranscribeOptions(language=language))
+
+
+def test_transcribe_file_sends_the_language_detected_in_each_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A recording that changes language is transcribed in each language."""
+    client = LanguageClient([DetectedLanguage("fi", 0.99), DetectedLanguage("de", 1.0)])
+    _transcribe_with_language(monkeypatch, tmp_path, client, [3, 3])
+    assert client.languages == ["fi", "de"]
+
+
+def test_language_detection_looks_past_a_non_speech_opening(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Music labelled English with low probability does not set the language."""
+    client = LanguageClient(
+        [DetectedLanguage("en", 0.91), None, DetectedLanguage("fi", 0.99)],
+    )
+    _transcribe_with_language(monkeypatch, tmp_path, client, [3])
+    assert client.languages == ["fi"]
+
+
+def test_chunk_without_a_certain_language_keeps_the_previous_one(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The server guesses only until a language has been recognized."""
+    unsure = DetectedLanguage("en", 0.5)
+    client = LanguageClient([unsure, DetectedLanguage("fi", 0.99), unsure])
+    _transcribe_with_language(monkeypatch, tmp_path, client, [1, 1, 1])
+    assert client.languages == ["auto", "fi", "fi"]
+
+
+def test_explicit_language_is_sent_without_detection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A chosen language applies to every chunk with no detection requests."""
+    client = LanguageClient([])
+    _transcribe_with_language(monkeypatch, tmp_path, client, [1, 1], language="fi")
+    assert client.languages == ["fi", "fi"]
+
+
+def test_transcription_continues_when_language_detection_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A server that cannot detect languages still transcribes the audio."""
+
+    class DetectionFailsClient(LanguageClient):
+        def detect_language(self, audio: bytes) -> DetectedLanguage | None:  # noqa: ARG002
+            msg = "detection unavailable"
+            raise TranscriptionError(msg)
+
+    client = DetectionFailsClient([])
+    with structlog.testing.capture_logs() as logs:
+        monkeypatch.setattr("whisper_transcribe.core.log", structlog.get_logger())
+        _transcribe_with_language(monkeypatch, tmp_path, client, [1])
+    assert client.languages == ["auto"]
+    assert [log["event"] for log in logs if log["log_level"] == "warning"] == [
+        "language_detection_failed",
+    ]
 
 
 def test_transcribe_file_failure_mid_chunks_leaves_no_output(
@@ -862,8 +1160,10 @@ def test_transcribe_directory_continues_after_failure(
     (tmp_path / "a.mp3").touch()
     (tmp_path / "b.mp3").touch()
     results = transcribe_directory(tmp_path, FailingClient(), TranscribeOptions())
-    assert len(results) == 2
-    assert all(r.status == "failed" for r in results)
+    assert [(r.status, r.detail) for r in results] == [
+        ("failed", "server unreachable"),
+        ("failed", "server unreachable"),
+    ]
 
 
 def test_transcribe_directory_logs_batch_events(
@@ -905,6 +1205,334 @@ def test_merge_transcripts_srt_shifts_and_renumbers() -> None:
         "2\n00:00:12,000 --> 00:00:13,000\nsecond\n\n"
         "3\n00:01:10,000 --> 00:01:11,000\nthird\n\n"
         "4\n00:01:12,000 --> 00:01:13,000\nfourth\n"
+    )
+
+
+def test_transcribe_file_ends_cues_with_the_recording_when_it_is_padded(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Silence added to a very short last chunk is not part of the recording."""
+    chunks = [
+        (0.0, bytes(WAV_HEADER_SIZE + 10 * WINDOW_BYTES)),
+        (300.0, bytes(WAV_HEADER_SIZE + MIN_CHUNK_SAMPLES * 2)),
+    ]
+    monkeypatch.setattr(
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: FakeChunkStream(chunks, 300.02),
+    )
+    client = FixedResponseClient(_speech([("words", 0.0, 0.1)], "vtt"))
+    result = transcribe_file(tmp_path / "a.mp3", client, TranscribeOptions())
+    assert result.output.read_text() == _speech(
+        [("words", 0.0, 0.1), ("words", 300.0, 300.02)],
+        "vtt",
+    )
+
+
+def test_transcribe_file_ends_cues_before_a_trailing_gap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The last audio sent limits its cues, not the later end of the recording."""
+    audio = bytes(WAV_HEADER_SIZE + WINDOW_BYTES)
+    monkeypatch.setattr(
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: FakeChunkStream([(300.0, audio)], 900.0),
+    )
+    client = FixedResponseClient(_speech([("words", 28.0, 58.0)], "vtt"))
+    result = transcribe_file(tmp_path / "a.mp3", client, TranscribeOptions())
+    assert result.output.read_text() == _speech([("words", 328.0, 330.0)], "vtt")
+
+
+def test_transcribe_file_reports_the_unpadded_duration(tmp_path: Path) -> None:
+    """A recording under 100 ms keeps its own length in verbose_json."""
+    mp3 = tmp_path / "a.mp3"
+    duration = write_mp3(mp3, [(0.02, False)])
+    client = FixedResponseClient(
+        json.dumps(
+            {"text": "a", "duration": 0.1, "segments": [{"start": 0.0, "end": 0.1}]},
+        ),
+    )
+    options = TranscribeOptions(response_format="verbose_json")
+    merged = json.loads(transcribe_file(mp3, client, options).output.read_text())
+    assert merged["duration"] == pytest.approx(duration, abs=0.001)
+    assert merged["segments"] == [{"start": 0.0, "end": merged["duration"]}]
+
+
+LATE_SPEECH = [
+    ("last words", 298.0, 329.0),
+    ("late words", 331.0, 332.0),
+    ("later words", 332.0, 333.0),
+]
+FITTED_SPEECH = [
+    ("last words", 298.0, 299.13),
+    ("late words", 299.13, 299.63),
+    ("later words", 299.63, 300.13),
+    ("next words", 300.13, 300.5),
+]
+
+
+def _clock(seconds: float, separator: str) -> str:
+    minutes, rest = divmod(seconds, 60)
+    return f"00:{int(minutes):02d}:{rest:06.3f}".replace(".", separator)
+
+
+def _speech(cues: list[tuple[str, float, float]], response_format: str) -> str:
+    """Render cues as the server does."""
+    if response_format == "verbose_json":
+        segments = [
+            {
+                "text": text,
+                "start": start,
+                "end": end,
+                "words": [{"word": text, "start": start, "end": end}],
+            }
+            for text, start, end in cues
+        ]
+        return json.dumps({"text": " ".join(c[0] for c in cues), "segments": segments})
+    separator = "," if response_format == "srt" else "."
+    blocks = [
+        (f"{number}\n" if response_format == "srt" else "")
+        + f"{_clock(start, separator)} --> {_clock(end, separator)}\n{text}\n"
+        for number, (text, start, end) in enumerate(cues, 1)
+    ]
+    header = "WEBVTT\n\n" if response_format == "vtt" else ""
+    return header + "\n".join(blocks)
+
+
+@pytest.mark.parametrize("response_format", ["vtt", "srt"])
+def test_merged_cues_keep_all_words_within_their_chunk(response_format: str) -> None:
+    """Cues beyond a chunk's audio are shown in order just before its end."""
+    merged = merge_transcripts(
+        [
+            _speech(LATE_SPEECH, response_format),
+            _speech([("next words", 0.0, 31.0)], response_format),
+        ],
+        [0.0, 300.13],
+        response_format,
+        ends=[300.13, 300.5],
+    )
+    assert merged == _speech(FITTED_SPEECH, response_format)
+
+
+def test_merged_segments_keep_all_words_within_their_chunk() -> None:
+    """verbose_json segments get the cue times, and words stay inside them."""
+    merged = json.loads(
+        merge_transcripts(
+            [
+                _speech(LATE_SPEECH, "verbose_json"),
+                _speech([("next words", 0.0, 31.0)], "verbose_json"),
+            ],
+            [0.0, 300.13],
+            "verbose_json",
+            ends=[300.13, 300.5],
+        ),
+    )
+    segments = merged["segments"]
+    assert [s["text"] for s in segments] == [cue[0] for cue in FITTED_SPEECH]
+    assert [(s["start"], s["end"]) for s in segments] == [
+        pytest.approx(cue[1:]) for cue in FITTED_SPEECH
+    ]
+    for segment in segments:
+        (word,) = segment["words"]
+        assert segment["start"] <= word["start"] <= word["end"] <= segment["end"]
+
+
+def test_merged_cue_within_a_millisecond_of_the_chunk_end_stays_visible() -> None:
+    """A cue has a duration after its times are rounded for the output."""
+    merged = merge_transcripts(
+        [_speech([("words", 10.0, 11.0)], "vtt"), _speech([], "vtt")],
+        [0.0, 10.0003],
+        "vtt",
+    )
+    assert merged == _speech([("words", 9.5, 10.0)], "vtt")
+
+
+@pytest.mark.parametrize("response_format", ["vtt", "srt", "verbose_json"])
+@pytest.mark.parametrize(
+    ("seconds", "cues", "expected"),
+    [
+        pytest.param(
+            300.0,
+            [(290.0, 298.98), (298.98, 300.0), (301.0, 302.0)],
+            [(290.0, 298.98), (298.98, 299.5), (299.5, 300.0)],
+            id="earlier cue has enough time",
+        ),
+        pytest.param(
+            300.0,
+            [(290.0, 299.25), (299.25, 299.75), (299.75, 300.0), (301.0, 302.0)],
+            [(290.0, 298.5), (298.5, 299.0), (299.0, 299.5), (299.5, 300.0)],
+            id="earlier cues start earlier",
+        ),
+        pytest.param(
+            0.9,
+            [(0.1, 0.8), (1.0, 2.0), (2.0, 3.0)],
+            [(0.0, 0.3), (0.3, 0.6), (0.6, 0.9)],
+            id="chunk shorter than a second",
+        ),
+        pytest.param(
+            300.0,
+            [(299.7, 299.8), (299.8, 330.0)],
+            [(299.7, 299.8), (299.8, 300.0)],
+            id="no late cue",
+        ),
+    ],
+)
+def test_every_cue_stays_visible_next_to_late_cues(
+    response_format: str,
+    seconds: float,
+    cues: list[tuple[float, float]],
+    expected: list[tuple[float, float]],
+) -> None:
+    """Late cues and the cues before them share the end of the chunk."""
+    offset = 600.0
+    merged = merge_transcripts(
+        [
+            _speech(
+                [(f"words {i}", *times) for i, times in enumerate(cues)],
+                response_format,
+            ),
+        ],
+        [offset],
+        response_format,
+        ends=[offset + seconds],
+    )
+    spoken = [
+        (f"words {i}", start + offset, end + offset)
+        for i, (start, end) in enumerate(expected)
+    ]
+    if response_format != "verbose_json":
+        assert merged == _speech(spoken, response_format)
+        return
+    assert [
+        (s["text"], pytest.approx(s["start"]), pytest.approx(s["end"]))
+        for s in json.loads(merged)["segments"]
+    ] == spoken
+
+
+def test_merged_cue_keeps_its_settings_when_its_end_is_capped() -> None:
+    """Only the two times on a cue timing line change."""
+    settings = "align:start position:00:00:01.000"
+    response = f"WEBVTT\n\n00:01.000 --> 00:09.000 {settings}\nwords\n"
+    merged = merge_transcripts([response, response], [0.0, 5.0], "vtt", ends=[3.0, 9.0])
+    assert merged == (
+        f"WEBVTT\n\n00:00:01.000 --> 00:00:03.000 {settings}\nwords\n\n"
+        f"00:00:06.000 --> 00:00:09.000 {settings}\nwords\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("segment", "words", "expected"),
+    [
+        pytest.param(
+            (301.0, 302.0),
+            [(301.0, 301.4), (301.4, 302.0)],
+            [(299.5, 299.9), (299.9, 300.0)],
+            id="segment moved earlier",
+        ),
+        pytest.param(
+            (298.0, 328.0),
+            [(298.5, 299.9), (299.9, 303.0), (303.0, 304.0)],
+            [(298.5, 299.9), (299.9, 300.0), (300.0, 300.0)],
+            id="segment end capped",
+        ),
+        pytest.param(
+            (10.0, 12.0),
+            [(10.0, 9.5), (10.0, 11.0), (12.0, 12.0)],
+            [(10.0, 10.0), (10.0, 11.0), (12.0, 12.0)],
+            id="word ends before it starts",
+        ),
+        pytest.param(
+            (10.0, 12.0),
+            [(9.0, 11.0), (11.0, 13.0), (13.0, 14.0)],
+            [(10.0, 11.0), (11.0, 12.0), (12.0, 12.0)],
+            id="words outside an unchanged segment",
+        ),
+        pytest.param(
+            (None, None),
+            [(298.0, 299.0), (301.0, 302.0)],
+            [(298.0, 299.0), (300.0, 300.0)],
+            id="segment without times",
+        ),
+    ],
+)
+def test_merged_words_stay_in_order_inside_their_segment(
+    segment: tuple[float | None, float | None],
+    words: list[tuple[float, float]],
+    expected: list[tuple[float, float]],
+) -> None:
+    """Words move with their segment, and only wrong word times change."""
+    times = {
+        key: value
+        for key, value in zip(("start", "end"), segment, strict=True)
+        if value is not None
+    }
+    spoken = [{"word": "w", "start": a, "end": b, "t_dtw": 30_500} for a, b in words]
+    response = json.dumps({"text": "w", "segments": [{**times, "words": spoken}]})
+    merged = json.loads(
+        merge_transcripts([response], [600.0], "verbose_json", ends=[900.0]),
+    )
+    (shifted,) = merged["segments"]
+    assert shifted.keys() == {*times, "words"}
+    assert [(w["start"] - 600, w["end"] - 600) for w in shifted["words"]] == [
+        pytest.approx(pair) for pair in expected
+    ]
+    assert {w["t_dtw"] for w in shifted["words"]} == {90_000}
+
+
+def test_merged_dtw_times_stay_inside_their_chunk() -> None:
+    """A segment start beyond any real time does not break its words."""
+    words = [{"word": "w", "start": 3.0, "t_dtw": 0}]
+    segment = {"start": 1e308, "end": 3.0, "words": words}
+    response = json.dumps({"text": "w", "segments": [segment]})
+    merged = json.loads(
+        merge_transcripts([response], [300.0], "verbose_json", ends=[600.0]),
+    )
+    (word,) = merged["segments"][0]["words"]
+    assert 30_000 <= word["t_dtw"] <= 60_000
+
+
+def test_merged_dtw_times_move_with_their_segment() -> None:
+    """A late segment keeps the distance between its start and its DTW times."""
+    words = [{"word": "w", "start": 301.0, "end": 301.4, "t_dtw": 30_120}]
+    segment = {"start": 301.0, "end": 302.0, "words": words}
+    response = json.dumps({"text": "w", "segments": [segment]})
+    merged = json.loads(
+        merge_transcripts([response], [300.0], "verbose_json", ends=[600.0]),
+    )
+    assert merged["segments"][0]["start"] == 599.5
+    assert merged["segments"][0]["words"][0]["t_dtw"] == 59_970
+
+
+def test_merged_words_without_times_stay_without_times() -> None:
+    """A word gets no time that the server did not send."""
+    words = [{"word": "a"}, {"word": "b", "start": 1.0}, {"word": "c", "end": 2.0}]
+    response = json.dumps(
+        {"text": "a b c", "segments": [{"start": 0.0, "end": 2.0, "words": words}]},
+    )
+    merged = json.loads(merge_transcripts([response], [300.0], "verbose_json"))
+    assert merged["segments"][0]["words"] == [
+        {"word": "a"},
+        {"word": "b", "start": 301.0},
+        {"word": "c", "end": 302.0},
+    ]
+
+
+def test_transcribe_file_ends_cues_with_the_audio_of_each_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Cues do not run into a skipped gap or past the end of the recording."""
+    audio = bytes(WAV_HEADER_SIZE + WINDOW_BYTES)
+    monkeypatch.setattr(
+        "whisper_transcribe.core.iter_wav_chunks",
+        lambda _p: FakeChunkStream([(0.0, audio), (600.0, audio)], 630.0),
+    )
+    client = FixedResponseClient(_speech([("words", 28.0, 58.0)], "vtt"))
+    result = transcribe_file(tmp_path / "a.mp3", client, TranscribeOptions())
+    assert result.output.read_text() == _speech(
+        [("words", 28.0, 30.0), ("words", 628.0, 630.0)],
+        "vtt",
     )
 
 
@@ -1064,7 +1692,7 @@ def test_transcribe_directory_records_malformed_json_response(
         ),
     )
 
-    class MalformedJSONClient:
+    class MalformedJSONClient(NoDetectionClient):
         def __init__(self) -> None:
             self.calls = 0
 
@@ -1074,6 +1702,7 @@ def test_transcribe_directory_records_malformed_json_response(
             *,
             response_format: str = "json",  # noqa: ARG002
             temperature: float = 0.0,  # noqa: ARG002
+            language: str = "auto",  # noqa: ARG002
         ) -> str:
             self.calls += 1
             return '{"text":"first"}' if self.calls == 1 else "not json"

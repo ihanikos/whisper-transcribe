@@ -8,9 +8,15 @@ from pathlib import Path
 
 import structlog
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
-from whisper_transcribe.client import DEFAULT_SERVER_URL, WhisperClient
+from whisper_transcribe.client import (
+    AUTO_LANGUAGE,
+    DEFAULT_SERVER_URL,
+    LANGUAGES,
+    WhisperClient,
+)
 from whisper_transcribe.core import (
     SUPPORTED_FORMATS,
     FileResult,
@@ -70,6 +76,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="sampling temperature (default: 0.0)",
     )
     parser.add_argument(
+        "-l",
+        "--language",
+        type=str.lower,
+        choices=(AUTO_LANGUAGE, *LANGUAGES),
+        default=AUTO_LANGUAGE,
+        metavar="CODE",
+        help="spoken language code, such as en or fi (default: auto-detect)",
+    )
+    parser.add_argument(
         "--overwrite",
         action="store_true",
         help="overwrite existing transcripts (default: skip them)",
@@ -93,9 +108,9 @@ def _render_summary(results: list[FileResult]) -> None:
     for result in results:
         detail = result.detail or str(result.output)
         table.add_row(
-            result.source.name,
+            escape(result.source.name),
             f"[{status_style[result.status]}]{result.status}[/]",
-            detail,
+            escape(detail),
         )
     console.print(table)
     tally = dict.fromkeys(status_style, 0)
@@ -130,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     options = TranscribeOptions(
         response_format=args.response_format,
         temperature=args.temperature,
+        language=args.language,
         recursive=args.recursive,
         overwrite=args.overwrite,
     )

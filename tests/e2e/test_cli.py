@@ -19,11 +19,15 @@ CANNED_VTT = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello world.\n"
 
 @pytest.fixture()
 def _mock_server(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Stub the HTTP transport so CLI tests do not need a live whisper server."""
+    """Stub the HTTP transport and record the language of each transcription."""
     requests: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request.method)
+        body = request.read()
+        if b'name="detect_language"\r\n\r\ntrue\r\n' in body:
+            return httpx.Response(200, json={"language_probabilities": {"fi": 0.99}})
+        _, _, language = body.partition(b'name="language"\r\n\r\n')
+        requests.append(language.partition(b"\r\n")[0].decode())
         return httpx.Response(200, text=CANNED_VTT)
 
     # capture the real class before patching to avoid infinite recursion
@@ -44,6 +48,35 @@ def test_cli_transcribes_mp3_and_exits_zero(
     code = main([str(tmp_path)])
     assert code == EXIT_OK
     assert (tmp_path / "audio.vtt").read_text() == CANNED_VTT
+
+
+@pytest.mark.parametrize(
+    ("arguments", "language"),
+    [([], "fi"), (["--language", "de"], "de"), (["-l", "DE"], "de")],
+)
+def test_cli_transcribes_in_the_chosen_or_detected_language(
+    tmp_path: Path,
+    _mock_server: list[str],
+    arguments: list[str],
+    language: str,
+) -> None:
+    """The default detects the language; --language overrides it."""
+    write_mp3(tmp_path / "audio.mp3", [(1.0, False)])
+    assert main([str(tmp_path), *arguments]) == EXIT_OK
+    assert _mock_server == [language]
+
+
+def test_cli_reports_an_unknown_language_before_transcribing(
+    tmp_path: Path,
+    _mock_server: list[str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An unknown code is a usage error, because the server would accept it."""
+    with pytest.raises(SystemExit) as error:
+        main([str(tmp_path), "--language", "xx"])
+    assert error.value.code == EXIT_BAD_USAGE
+    assert "'xx'" in capsys.readouterr().err
+    assert _mock_server == []
 
 
 def test_cli_transcribes_chunked_mp3_without_temporary_wav_files(
@@ -67,8 +100,6 @@ def test_cli_transcribes_chunked_mp3_without_temporary_wav_files(
     assert duration > MAX_CHUNK_SECONDS
 
     log_file = tmp_path / "whisper-transcribe.log"
-    transcript = mp3.with_suffix(".vtt").resolve()
-    allowed_writes = {transcript, log_file.resolve()}
     writes: list[Path] = []
     audit_active = True
 
@@ -96,7 +127,9 @@ def test_cli_transcribes_chunked_mp3_without_temporary_wav_files(
 
     assert code == EXIT_OK
     assert len(_mock_server) > 1
-    assert set(writes) == allowed_writes
+    (temporary,) = set(writes) - {log_file.resolve()}
+    assert temporary.parent == recording_dir.resolve()
+    assert temporary.suffix == ".tmp"
     assert {path.name for path in recording_dir.iterdir()} == {"long.mp3", "long.vtt"}
     assert list(system_temp.iterdir()) == []
 
@@ -121,6 +154,22 @@ def test_cli_exits_one_when_a_file_fails(
     (tmp_path / "audio.mp3").write_bytes(b"not an mp3")
     code = main([str(tmp_path)])
     assert code == EXIT_FAILURES
+
+
+def test_cli_summary_shows_file_names_and_errors_literally(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Square brackets in names and server errors are text, not markup."""
+    write_mp3(tmp_path / "a[b].mp3", [(1.0, False)])
+    error = httpx.Response(500, text="[/oops]")
+    client = httpx.Client(transport=httpx.MockTransport(lambda _request: error))
+    monkeypatch.setattr("whisper_transcribe.client.httpx.Client", lambda **_kw: client)
+    assert main([str(tmp_path)]) == EXIT_FAILURES
+    summary = capsys.readouterr().out
+    assert "a[b].mp3" in summary
+    assert "[/oops]" in summary
 
 
 def test_cli_skips_existing_transcripts_by_default(

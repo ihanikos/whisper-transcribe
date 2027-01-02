@@ -30,6 +30,10 @@ MAX_CHUNK_SECONDS = CHUNK_SECONDS + 2 * CHUNK_TOLERANCE
 SILENCE_THRESHOLD = 512
 SILENCE_MIN_SECONDS = 0.3
 
+# whisper.cpp reads past its buffer at 200 samples or fewer, and language
+# detection fails at 40. It returns no text below 100 ms.
+MIN_CHUNK_SAMPLES = WHISPER_SAMPLE_RATE // 10
+
 # Canonical PCM WAV header length (RIFF + fmt + data chunk headers).
 WAV_HEADER_SIZE = 44
 
@@ -130,7 +134,7 @@ class _ChunkBuffer:
         """Yield the final partial chunk at true decoder EOF."""
         if self.pcm and any(is_decoded for _, is_decoded in self.spans):
             start = self.start_samples / WHISPER_SAMPLE_RATE
-            yield start, _wav_bytes(bytes(self.pcm))
+            yield start, _wav_bytes(bytes(self.pcm).ljust(MIN_CHUNK_SAMPLES * 2, b"\0"))
 
     def _emit_ready(self) -> Iterator[tuple[float, bytes]]:
         while len(self.pcm) > self.max_bytes:
@@ -473,6 +477,33 @@ def _silence_midpoints(pcm: bytes, window_start: float) -> list[float]:
     if quiet_start is not None and len(samples) - quiet_start >= size:
         add_run(quiet_start, len(samples))
     return midpoints
+
+
+def iter_wav_windows(
+    wav_bytes: bytes,
+    seconds: float,
+    *,
+    min_seconds: float,
+    limit: int,
+) -> Iterator[bytes]:
+    """Yield up to ``limit`` windows spread evenly over one of this module's WAVs.
+
+    The first window starts with the audio and the last one ends with it. A
+    remainder shorter than ``min_seconds`` adds no window.
+    """
+    pcm = memoryview(wav_bytes)[WAV_HEADER_SIZE:]
+    samples = len(pcm) // 2
+    size = int(seconds * WHISPER_SAMPLE_RATE)
+    min_samples = int(min_seconds * WHISPER_SAMPLE_RATE)
+    count = min(limit, len(range(0, samples - min_samples + 1, size)))
+    for index in range(count):
+        start = max(0, samples - size) * index // max(1, count - 1)
+        yield _wav_bytes(bytes(pcm[start * 2 : (start + size) * 2]))
+
+
+def wav_seconds(wav_bytes: bytes) -> float:
+    """Return the length of one of this module's WAVs."""
+    return (len(wav_bytes) - WAV_HEADER_SIZE) / 2 / WHISPER_SAMPLE_RATE
 
 
 def _wav_bytes(pcm: bytes) -> bytes:
